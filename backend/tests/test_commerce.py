@@ -35,6 +35,20 @@ def test_search_hides_unsafe_and_explains(make_user):
                 assert d.safe_for_you and "soy" not in d.allergens and d.veg_type == "veg"
 
 
+def test_mood_words_relax_query_but_keep_safety(make_user):
+    uid = make_user(diet="jain", allergens=["peanut"], city="Bengaluru")
+    with session_scope() as db:
+        u = db.get(User, uid)
+        res = catalog.search(db, u, query="light healthy salad soup", max_price=200)
+        assert res.restaurants, "a query with no name matches should fall back to safe options"
+        assert res.applied_filters.get("query_relaxed") is True
+        for r in res.restaurants:
+            for d in r.matching_dishes:
+                assert d.safe_for_you and "peanut" not in d.allergens and d.price <= 200
+        exact = catalog.search(db, u, query="idli")
+        assert exact.applied_filters.get("query_relaxed") is None
+
+
 def test_search_filters_and_eta(make_user):
     uid = make_user(diet="veg", allergens=["peanut"], city="Bengaluru")
     with session_scope() as db:

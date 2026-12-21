@@ -193,6 +193,25 @@ def search(
                 f"{top}. Do not relax diet or allergen rules; tell the user and offer a safe alternative "
                 "(e.g. search again without the cuisine/query filter)."
             )
+        elif tokens:
+            # No dish/cuisine/restaurant name contains any query word (e.g. "light healthy salad").
+            # Relax ONLY the free-text query; every safety and user filter stays applied.
+            relaxed = search(
+                db, user, query=None, cuisine=cuisine, veg_only=veg_only, max_price=max_price,
+                min_rating=min_rating, max_eta_minutes=max_eta_minutes, min_spice=min_spice,
+                max_spice=max_spice, exclude_allergens=exclude_allergens, include_unsafe=include_unsafe,
+                include_closed=include_closed, sort=sort, limit=limit,
+            )
+            if relaxed.restaurants:
+                relaxed.applied_filters["query"] = query
+                relaxed.applied_filters["query_relaxed"] = True
+                relaxed.note = (
+                    f"No dish names on Twiggy in {city} contain '{query}'. These are safe options in {city} with "
+                    "your other filters still applied; pick the ones that fit what the user described "
+                    "(e.g. 'light' or 'not fried' = avoid names with Fry, Pakora, Bhature, Fries) and say so."
+                )
+                return relaxed
+            note = f"Nothing on Twiggy in {city} matches that request. Try a broader query or another cuisine."
         else:
             note = f"Nothing on Twiggy in {city} matches that request. Try a broader query or another cuisine."
     return SearchResult(
