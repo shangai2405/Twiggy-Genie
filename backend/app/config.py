@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_api_key: str = ""
     llm_model: str = "gemini-flash-latest"
+    llm_fallback_models: str = ""            
     llm_reasoning_effort: str = "low"         # "" to omit (needed for providers that reject it)
     llm_temperature: float = 0.2
     llm_price_in_per_m: float = 0.0           # USD per 1M input tokens, for eval cost reporting
