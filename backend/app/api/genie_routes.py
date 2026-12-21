@@ -28,6 +28,14 @@ def _sse(event: dict) -> str:
     return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 
 
+def _root_cause(exc: BaseException) -> BaseException:
+    """Errors raised inside the MCP client's connection arrive wrapped in an
+    ExceptionGroup; dig out the first real exception so the message is useful."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return exc
+
+
 @router.post("/chat")
 async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     user_id = user.id
@@ -38,11 +46,13 @@ async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = D
             genie = Genie()
             async for event in genie.turn(user_id, body.message, body.conversation_id):
                 yield _sse(event)
-        except LLMNotConfigured as e:
-            yield _sse({"type": "error", "message": str(e)})
-        except Exception as e:  # surface failures in the chat instead of a silent broken stream
+        except Exception as e:  # surface the real cause in the chat, not the TaskGroup wrapper
+            root = _root_cause(e)
+            if isinstance(root, LLMNotConfigured):
+                yield _sse({"type": "error", "message": str(root)})
+                return
             log.exception("genie turn failed")
-            yield _sse({"type": "error", "message": f"Genie hit an error: {type(e).__name__}: {str(e)[:300]}"})
+            yield _sse({"type": "error", "message": f"Genie hit an error: {type(root).__name__}: {str(root)[:300]}"})
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
