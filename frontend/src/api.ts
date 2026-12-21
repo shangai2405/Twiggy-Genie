@@ -1,0 +1,132 @@
+// Small typed client for the Twiggy REST API + SSE streams.
+
+export type CartLine = { dish_id: string; name: string; unit_price: number; quantity: number; line_total: number };
+export type Cart = {
+  is_empty: boolean;
+  restaurant_id?: string | null;
+  restaurant_name?: string | null;
+  items: CartLine[];
+  item_count: number;
+  total: number;
+  eta_minutes?: number | null;
+  warnings: string[];
+};
+export type Preview = {
+  confirmation_id: string;
+  restaurant_name: string;
+  items: CartLine[];
+  total: number;
+  eta_minutes: number;
+  expires_at: string;
+  deliver_to: { line: string; city: string };
+  required_acknowledgements: { code: string; message: string }[];
+};
+export type TimelineStep = { status: string; at: string; reached: boolean };
+export type Order = {
+  order_id: string;
+  status: string;
+  restaurant_name: string;
+  items: CartLine[];
+  total: number;
+  eta_minutes: number;
+  minutes_remaining: number;
+  can_cancel: boolean;
+  timeline: TimelineStep[];
+};
+export type Profile = {
+  name: string;
+  email: string;
+  diet: string;
+  allergens: string[];
+  city: string;
+  address_line: string;
+  default_budget: number;
+  meal_slot: string;
+  usual_orders: { restaurant_name: string; dish_name: string; times_ordered: number }[];
+};
+export type GenieEvent =
+  | { type: "conversation"; id: string }
+  | { type: "tool_call"; id: string; name: string; args: Record<string, unknown>; by: "llm" | "code" }
+  | { type: "tool_result"; id: string; name: string; ok: boolean; summary: string }
+  | { type: "cart"; cart: Cart }
+  | { type: "preview"; preview: Preview }
+  | { type: "order"; order: Order }
+  | { type: "message"; text: string; quick_replies?: string[] }
+  | { type: "done"; stats: Record<string, number | string> }
+  | { type: "error"; message: string };
+
+const TOKEN_KEY = "twiggy_token";
+export const getToken = () => localStorage.getItem(TOKEN_KEY);
+export const setToken = (t: string | null) => (t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY));
+
+export class ApiError extends Error {
+  constructor(public status: number, public code: string, message: string) {
+    super(message);
+  }
+}
+
+export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts.headers as Record<string, string>) } });
+  if (!res.ok) {
+    let code = String(res.status);
+    let message = res.statusText;
+    try {
+      const body = await res.json();
+      if (body.error) ({ code, message } = body.error);
+      else if (typeof body.detail === "string") message = body.detail;
+      else if (Array.isArray(body.detail))
+        message = body.detail
+          .map((d: { loc?: string[]; msg?: string }) => `${(d.loc || []).slice(-1)[0] ?? "field"}: ${(d.msg || "").split(":")[0]}`)
+          .join("; ");
+    } catch {
+      /* not json */
+    }
+    if (res.status === 401) setToken(null);
+    throw new ApiError(res.status, code, message);
+  }
+  return res.json() as Promise<T>;
+}
+
+/** POST/GET a Server-Sent-Events endpoint with auth headers (EventSource can't send them). */
+export async function streamSSE(
+  path: string,
+  init: RequestInit,
+  onEvent: (data: any) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const token = getToken();
+  const res = await fetch(path, {
+    ...init,
+    signal,
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  });
+  if (!res.ok || !res.body) throw new ApiError(res.status, String(res.status), await res.text());
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const data = chunk
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trim())
+        .join("\n");
+      if (data) {
+        try {
+          onEvent(JSON.parse(data));
+        } catch {
+          /* ignore partial */
+        }
+      }
+    }
+  }
+}

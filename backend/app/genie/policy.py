@@ -1,0 +1,53 @@
+"""Deterministic, code-level decisions that must not depend on the LLM.
+
+- Is this message an explicit "yes" to a pending preview? (only then do we place)
+- Is it a "no"?
+- Did the user ask to cancel an order in *this* message? (only then may cancel_order run)
+"""
+import re
+
+_AFFIRM = [
+    r"yes", r"y", r"yeah", r"yep", r"yup", r"ya", r"yess+", r"sure", r"ok", r"okay", r"okk+", r"k",
+    r"confirm(ed)?", r"place( it| the order| order)?", r"go ahead", r"do it", r"please do", r"go for it",
+    r"sounds good", r"perfect", r"absolutely", r"correct", r"done", r"order it", r"book it",
+    r"haan?", r"ha+n*", r"han ji", r"haan ji", r"ji", r"theek hai", r"thik hai", r"kar do", r"order kar do",
+    r"chalega", r"bilkul",
+]
+_DENY = [r"no", r"nope", r"nah", r"don'?t", r"do not", r"stop", r"wait", r"hold on", r"not now",
+         r"nahi?n?", r"mat", r"ruk(o)?", r"cancel( it)?", r"never ?mind"]
+_MODIFIERS = re.compile(
+    r"\b(but|instead|change|swap|remove|add|make it|less|more|without|except|also|replace|different|another|"
+    r"spicier|milder|cheaper|extra|only|just one|two|three|four|five|double|half)\b",
+    re.I,
+)
+_AFFIRM_RE = re.compile(r"^(?:" + "|".join(_AFFIRM) + r")\b", re.I)
+_DENY_RE = re.compile(r"^(?:" + "|".join(_DENY) + r")\b", re.I)
+_CANCEL_RE = re.compile(r"\bcancel\b|\bband kar\b|\brad kar\b|\bmat bhej\b|\bcall off\b", re.I)
+
+
+_FILLER = {"please", "pls", "plz", "bhai", "yaar", "thanks", "thank", "you", "genie", "the"}
+
+
+def _norm(text: str) -> str:
+    words = re.sub(r"[^\w\s'₹]", " ", (text or "").lower()).split()
+    kept = [w for w in words if w not in _FILLER]
+    return " ".join(kept or words)
+
+
+def classify_reply(text: str) -> str:
+    """'affirm' | 'deny' | 'other'. Conservative: anything that also asks for a
+    change is 'other', so "yes but make it two" never places the old cart."""
+    t = _norm(text)
+    if not t or len(t.split()) > 8:
+        return "other"
+    if _MODIFIERS.search(t):
+        return "other"
+    if _DENY_RE.match(t):
+        return "deny"
+    if _AFFIRM_RE.match(t):
+        return "affirm"
+    return "other"
+
+
+def asks_to_cancel(text: str) -> bool:
+    return bool(_CANCEL_RE.search(text or ""))

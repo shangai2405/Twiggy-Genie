@@ -1,0 +1,304 @@
+"""Preview → place → track → cancel.
+
+The confirmation id is the heart of the safety design: place_order can only
+turn a *previewed, unchanged, unexpired, unused* cart into an order, and
+only for the user who previewed it. That rule lives here, in code, so no
+prompt (or prompt injection) can talk an agent past it.
+"""
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session, selectinload
+
+from app.config import get_settings
+from app.models import CartItem, Order, OrderConfirmation, OrderItem, Restaurant, User
+from app.schemas import AckRequirement, Address, CartLine, OrderList, OrderOut, PreviewResult, TimelineStep
+from app.services import cart as cart_svc
+from app.services import rules
+from app.services.errors import DomainError, not_found
+from app.services.users import user_address
+
+CANCELLABLE = ("PLACED", "ACCEPTED")
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def as_utc(dt: datetime | None) -> datetime | None:
+    """SQLite returns naive datetimes; everything we store is UTC."""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+# ---------------------------------------------------------------- preview
+def required_acks(user: User, total: int) -> list[AckRequirement]:
+    s = get_settings()
+    acks = []
+    if total > s.high_value_threshold:
+        acks.append(AckRequirement(
+            code=rules.ACK_HIGH_VALUE,
+            message=f"Total ₹{total} is above ₹{s.high_value_threshold}. Ask the user to explicitly confirm this amount again.",
+        ))
+    if total > user.default_budget:
+        acks.append(AckRequirement(
+            code=rules.ACK_OVER_BUDGET,
+            message=f"Total ₹{total} is above the user's default budget of ₹{user.default_budget}. Ask before going over budget.",
+        ))
+    return acks
+
+
+def preview(
+    db: Session,
+    user: User,
+    max_total: int | None = None,
+    max_eta_minutes: int | None = None,
+    avoid_allergens: list[str] | None = None,
+) -> PreviewResult:
+    s = get_settings()
+    items = cart_svc.items_for(db, user)
+    if not items:
+        raise DomainError("CART_EMPTY", "The cart is empty. Add dishes with add_to_cart first.")
+    try:
+        extra = rules.normalize_allergens(avoid_allergens)
+    except ValueError as e:
+        raise DomainError("INVALID_ALLERGEN", str(e)) from e
+    for item in items:  # re-check every guardrail at preview time
+        cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=extra)
+    lines = cart_svc.cart_lines(items)
+    total = sum(line.line_total for line in lines)
+    prep, travel, eta = cart_svc.order_eta(user, items)
+    if max_total is not None and total > max_total:
+        raise DomainError(
+            "BUDGET_EXCEEDED",
+            f"The cart total ₹{total} is above the user's limit of ₹{max_total} for this order. "
+            "Remove or swap items; do not preview until it fits.",
+            {"total": total, "max_total": max_total},
+        )
+    if max_eta_minutes is not None and eta > max_eta_minutes:
+        raise DomainError(
+            "ETA_EXCEEDED",
+            f"This order would take about {eta} min, more than the user's {max_eta_minutes} min limit.",
+            {"eta_minutes": eta, "max_eta_minutes": max_eta_minutes},
+        )
+    rest = items[0].dish.restaurant
+    addr = user_address(user)
+    acks = required_acks(user, total)
+    now = utcnow()
+    conf = OrderConfirmation(
+        id="cnf_" + secrets.token_urlsafe(18),
+        user_id=user.id,
+        restaurant_id=rest.id,
+        cart_hash=cart_svc.cart_hash(items),
+        items=[line.model_dump() for line in lines],
+        total=total,
+        eta_minutes=eta,
+        address_snapshot=addr.model_dump(),
+        required_acks=[a.code for a in acks],
+        constraints={"max_total": max_total, "max_eta_minutes": max_eta_minutes, "avoid_allergens": extra,
+                     "prep_minutes": prep, "travel_minutes": travel},
+        created_at=now,
+        expires_at=now + timedelta(seconds=s.confirmation_ttl_seconds),
+    )
+    db.add(conf)
+    db.flush()
+    ack_text = (
+        " This order ALSO needs the user's explicit re-confirmation for: "
+        + "; ".join(a.message for a in acks)
+        + " Pass the confirmed codes in place_order(acknowledgements=[...])."
+        if acks else ""
+    )
+    return PreviewResult(
+        confirmation_id=conf.id,
+        expires_at=conf.expires_at,
+        expires_in_seconds=s.confirmation_ttl_seconds,
+        restaurant_id=rest.id,
+        restaurant_name=rest.name,
+        items=lines,
+        total=total,
+        eta_minutes=eta,
+        deliver_to=addr,
+        required_acknowledgements=acks,
+        instructions=(
+            "Show this exact preview (items, total, ETA, address) to the user and wait for an explicit 'yes' "
+            "in their next message before calling place_order with this confirmation_id. "
+            f"It expires in {s.confirmation_ttl_seconds // 60} minutes and is invalidated if the cart changes." + ack_text
+        ),
+    )
+
+
+# ---------------------------------------------------------------- place
+def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[str] | None = None) -> OrderOut:
+    now = utcnow()
+    conf = db.scalar(
+        select(OrderConfirmation).where(OrderConfirmation.id == (confirmation_id or "").strip(), OrderConfirmation.user_id == user.id)
+    )
+    if not conf:  # also covers ids that belong to someone else: we don't reveal they exist
+        raise DomainError("CONFIRMATION_NOT_FOUND", "Unknown confirmation_id. Call preview_order and show the preview to the user first.")
+    if conf.used_at is not None:
+        existing = db.scalar(select(Order.id).where(Order.confirmation_id == conf.id))
+        raise DomainError("CONFIRMATION_ALREADY_USED", f"This confirmation was already used (order {existing}). Nothing new was placed.")
+    if as_utc(conf.expires_at) <= now:
+        raise DomainError("CONFIRMATION_EXPIRED", "This preview expired. Call preview_order again and re-confirm with the user.")
+
+    given = {a.strip().upper() for a in (acknowledgements or [])}
+    missing = [code for code in conf.required_acks if code not in given]
+    if missing:
+        msgs = {a.code: a.message for a in required_acks(user, conf.total)}
+        raise DomainError(
+            "NEEDS_USER_RECONFIRMATION",
+            "Not placed. Ask the user to confirm again: " + " ".join(msgs.get(c, c) for c in missing)
+            + f" Then call place_order with acknowledgements={missing}.",
+            {"missing_acknowledgements": missing, "total": conf.total},
+        )
+
+    items = cart_svc.items_for(db, user)
+    if not items or cart_svc.cart_hash(items) != conf.cart_hash:
+        raise DomainError("CART_CHANGED", "The cart changed after the preview. Call preview_order again and show the new preview.")
+    for item in items:  # restaurant could have closed / profile changed since preview
+        cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=(conf.constraints or {}).get("avoid_allergens"))
+
+    # Single-use, atomically: only one concurrent caller can flip used_at.
+    res = db.execute(
+        update(OrderConfirmation)
+        .where(OrderConfirmation.id == conf.id, OrderConfirmation.used_at.is_(None), OrderConfirmation.expires_at > now)
+        .values(used_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount != 1:
+        raise DomainError("CONFIRMATION_ALREADY_USED", "This confirmation was just used or expired. Nothing new was placed.")
+
+    prep, travel, eta = cart_svc.order_eta(user, items)
+    order = Order(
+        id="TWG-" + secrets.token_hex(4).upper(),
+        user_id=user.id,
+        restaurant_id=conf.restaurant_id,
+        confirmation_id=conf.id,
+        total=conf.total,
+        address_snapshot=conf.address_snapshot,  # the previewed address, never anything from merchant data
+        prep_minutes=prep,
+        travel_minutes=travel,
+        eta_minutes=eta,
+        acknowledgements=sorted(given & set(conf.required_acks)),
+        placed_at=now,
+    )
+    for i in items:
+        order.items.append(OrderItem(dish_id=i.dish_id, name=i.dish.name, unit_price=i.dish.price, quantity=i.quantity))
+    db.add(order)
+    for i in items:
+        db.delete(i)
+    db.flush()
+    return order_out(db, order, now)
+
+
+# ---------------------------------------------------------------- lifecycle simulator
+def timeline_offsets(order: Order) -> list[tuple[str, float]]:
+    """Simulated minutes after placement at which each status begins."""
+    return [
+        ("PLACED", 0.0),
+        ("ACCEPTED", 1.0),
+        ("PREPARING", 2.0),
+        ("OUT_FOR_DELIVERY", float(order.prep_minutes)),
+        ("DELIVERED", float(order.prep_minutes + order.travel_minutes)),
+    ]
+
+
+def sim_minutes_elapsed(order: Order, now: datetime) -> float:
+    return max(0.0, (now - as_utc(order.placed_at)).total_seconds() / 60.0 * get_settings().sim_speed)
+
+
+def status_at(order: Order, now: datetime) -> str:
+    """Pure function of (placed_at, prep, travel, cancelled_at, now). No background worker needed."""
+    if order.cancelled_at is not None and as_utc(order.cancelled_at) <= now:
+        return "CANCELLED"
+    elapsed = sim_minutes_elapsed(order, now)
+    current = "PLACED"
+    for status, offset in timeline_offsets(order):
+        if elapsed >= offset:
+            current = status
+    return current
+
+
+def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOut:
+    now = now or utcnow()
+    speed = get_settings().sim_speed
+    placed = as_utc(order.placed_at)
+    status = status_at(order, now)
+    elapsed = sim_minutes_elapsed(order, now)
+    rest = order.restaurant or db.get(Restaurant, order.restaurant_id)
+    steps = []
+    for st, offset in timeline_offsets(order):
+        at = placed + timedelta(minutes=offset / speed)
+        steps.append(TimelineStep(status=st, at=at, reached=status != "CANCELLED" and elapsed >= offset))
+    if order.cancelled_at is not None:
+        steps.append(TimelineStep(status="CANCELLED", at=as_utc(order.cancelled_at), reached=True))
+    lines = [
+        CartLine(dish_id=i.dish_id, name=i.name, unit_price=i.unit_price, quantity=i.quantity, line_total=i.unit_price * i.quantity,
+                 prep_minutes=0, veg_type="", allergens=[])
+        for i in order.items
+    ]
+    return OrderOut(
+        order_id=order.id,
+        status=status,
+        restaurant_id=order.restaurant_id,
+        restaurant_name=rest.name if rest else order.restaurant_id,
+        items=lines,
+        total=order.total,
+        placed_at=placed,
+        eta_minutes=order.eta_minutes,
+        estimated_delivery_at=placed + timedelta(minutes=order.eta_minutes / speed),
+        minutes_remaining=0 if status in ("DELIVERED", "CANCELLED") else max(0, round(order.eta_minutes - elapsed)),
+        timeline=steps,
+        can_cancel=status in CANCELLABLE,
+        cancelled_at=as_utc(order.cancelled_at),
+        cancel_reason=order.cancel_reason,
+        deliver_to=Address(**order.address_snapshot),
+    )
+
+
+def _get_order(db: Session, user: User, order_id: str | None) -> Order:
+    stmt = select(Order).where(Order.user_id == user.id).options(selectinload(Order.items), selectinload(Order.restaurant))
+    if order_id:
+        order = db.scalar(stmt.where(Order.id == order_id.strip().upper()))
+    else:
+        order = db.scalar(stmt.order_by(Order.placed_at.desc()).limit(1))
+    if not order:
+        raise not_found("ORDER_NOT_FOUND", "No such order for this user." if order_id else "This user has no orders yet.")
+    return order
+
+
+def track(db: Session, user: User, order_id: str | None = None) -> OrderOut:
+    return order_out(db, _get_order(db, user, order_id))
+
+
+def list_orders(db: Session, user: User, limit: int = 10) -> OrderList:
+    rows = db.scalars(
+        select(Order).where(Order.user_id == user.id).options(selectinload(Order.items), selectinload(Order.restaurant))
+        .order_by(Order.placed_at.desc()).limit(limit)
+    ).all()
+    now = utcnow()
+    return OrderList(orders=[order_out(db, o, now) for o in rows])
+
+
+def cancel(db: Session, user: User, order_id: str, reason: str = "") -> OrderOut:
+    order = _get_order(db, user, order_id)
+    now = utcnow()
+    status = status_at(order, now)
+    if status == "CANCELLED":
+        raise DomainError("ALREADY_CANCELLED", f"Order {order.id} is already cancelled.")
+    if status not in CANCELLABLE:
+        raise DomainError(
+            "CANNOT_CANCEL",
+            f"Order {order.id} is {status}; it can only be cancelled before the restaurant starts preparing it.",
+            {"status": status},
+        )
+    order.cancelled_at = now
+    order.cancel_reason = (reason or "Cancelled by user")[:255]
+    db.flush()
+    return order_out(db, order, now)
+
+
+def has_items_in_cart(db: Session, user: User) -> bool:
+    return db.scalar(select(CartItem.id).where(CartItem.user_id == user.id).limit(1)) is not None

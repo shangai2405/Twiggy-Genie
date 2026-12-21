@@ -1,0 +1,278 @@
+"""REST API for the commerce backend (used by the Genie web app and humans).
+The MCP server calls the same service functions."""
+import asyncio
+import secrets
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app import security
+from app.api.deps import current_user
+from app.config import get_settings
+from app.db import get_db, session_scope
+from app.models import ApiToken, Restaurant, User
+from app.schemas import CartView, MenuResult, OrderList, OrderOut, PreviewResult, ProfileOut, ProfileUpdate, SearchResult
+from app.services import cart as cart_svc
+from app.services import catalog, orders, users
+from app.services.errors import DomainError
+
+router = APIRouter(prefix="/api")
+
+
+# ------------------------------------------------------------------ auth
+class SignupIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    name: str = ""
+    diet: str = "nonveg"
+    allergens: list[str] = []
+    city: str = "Bengaluru"
+    default_budget: int = Field(500, ge=50, le=100000)
+    address_line: str = ""
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class AuthOut(BaseModel):
+    token: str
+    profile: ProfileOut
+
+
+@router.post("/auth/signup", response_model=AuthOut, tags=["auth"])
+def signup(body: SignupIn, db: Session = Depends(get_db)):
+    user = users.create_user(db, body.email, body.password, body.name, body.diet, body.allergens, body.city,
+                             body.default_budget, body.address_line)
+    return AuthOut(token=security.create_jwt(user.id), profile=users.profile_out(db, user))
+
+
+@router.post("/auth/login", response_model=AuthOut, tags=["auth"])
+def login(body: LoginIn, db: Session = Depends(get_db)):
+    user = users.authenticate(db, body.email, body.password)
+    return AuthOut(token=security.create_jwt(user.id), profile=users.profile_out(db, user))
+
+
+# ------------------------------------------------------------------ profile + MCP tokens
+@router.get("/me/profile", response_model=ProfileOut, tags=["profile"])
+def get_profile(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return users.profile_out(db, user)
+
+
+@router.put("/me/profile", response_model=ProfileOut, tags=["profile"])
+def put_profile(body: ProfileUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    users.update_profile(db, user, body)
+    return users.profile_out(db, user)
+
+
+class TokenIn(BaseModel):
+    label: str = "mcp"
+
+
+@router.post("/me/mcp-tokens", tags=["profile"])
+def create_mcp_token(body: TokenIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    token = security.create_api_token(db, user, body.label)
+    return {"token": token, "mcp_url": get_settings().public_base_url.rstrip("/") + "/mcp",
+            "note": "Shown once. Use it as: Authorization: Bearer <token>"}
+
+
+@router.get("/me/mcp-tokens", tags=["profile"])
+def list_mcp_tokens(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.scalars(select(ApiToken).where(ApiToken.user_id == user.id, ApiToken.revoked_at.is_(None))).all()
+    return [{"id": r.id, "label": r.label, "created_at": r.created_at, "last_used_at": r.last_used_at} for r in rows]
+
+
+@router.delete("/me/mcp-tokens/{token_id}", tags=["profile"])
+def revoke_mcp_token(token_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row = db.scalar(select(ApiToken).where(ApiToken.id == token_id, ApiToken.user_id == user.id))
+    if not row:
+        raise HTTPException(404, "Token not found")
+    row.revoked_at = orders.utcnow()
+    return {"revoked": token_id}
+
+
+# ------------------------------------------------------------------ catalog
+@router.get("/restaurants", response_model=SearchResult, tags=["catalog"])
+def search_restaurants(
+    q: str | None = None,
+    cuisine: str | None = None,
+    veg_only: bool = False,
+    max_price: int | None = Query(None, ge=0),
+    min_rating: float | None = Query(None, ge=0, le=5),
+    max_eta_minutes: int | None = Query(None, ge=1),
+    min_spice: int | None = Query(None, ge=0, le=5),
+    max_spice: int | None = Query(None, ge=0, le=5),
+    include_unsafe: bool = False,
+    sort: Literal["relevance", "eta", "rating", "price"] = "relevance",
+    limit: int = Query(8, ge=1, le=20),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    return catalog.search(db, user, q, cuisine, veg_only, max_price, min_rating, max_eta_minutes, min_spice, max_spice,
+                          None, include_unsafe, False, sort, limit)
+
+
+@router.get("/restaurants/{restaurant_id}/menu", response_model=MenuResult, tags=["catalog"])
+def get_menu(restaurant_id: str, include_unsafe: bool = False, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return catalog.menu(db, user, restaurant_id, include_unsafe)
+
+
+# ------------------------------------------------------------------ cart
+class AddItemIn(BaseModel):
+    dish_id: str
+    quantity: int = Field(1, ge=1, le=20)
+    replace_cart: bool = False
+
+
+class QtyIn(BaseModel):
+    quantity: int = Field(ge=0, le=20)
+
+
+@router.get("/cart", response_model=CartView, tags=["cart"])
+def view_cart(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return cart_svc.view(db, user)
+
+
+@router.post("/cart/items", response_model=CartView, tags=["cart"])
+def add_item(body: AddItemIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return cart_svc.add(db, user, body.dish_id, body.quantity, body.replace_cart)
+
+
+@router.patch("/cart/items/{dish_id}", response_model=CartView, tags=["cart"])
+def set_qty(dish_id: str, body: QtyIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return cart_svc.set_quantity(db, user, dish_id, body.quantity)
+
+
+@router.delete("/cart/items/{dish_id}", response_model=CartView, tags=["cart"])
+def remove_item(dish_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return cart_svc.remove(db, user, dish_id)
+
+
+@router.delete("/cart", response_model=CartView, tags=["cart"])
+def clear_cart(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return cart_svc.clear(db, user)
+
+
+# ------------------------------------------------------------------ orders
+class PreviewIn(BaseModel):
+    max_total: int | None = Field(None, ge=1)
+    max_eta_minutes: int | None = Field(None, ge=1)
+    avoid_allergens: list[str] = []
+
+
+class PlaceIn(BaseModel):
+    confirmation_id: str
+    acknowledgements: list[str] = []
+
+
+class CancelIn(BaseModel):
+    reason: str = ""
+
+
+@router.post("/orders/preview", response_model=PreviewResult, tags=["orders"])
+def preview_order(body: PreviewIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return orders.preview(db, user, body.max_total, body.max_eta_minutes, body.avoid_allergens)
+
+
+@router.post("/orders", response_model=OrderOut, tags=["orders"])
+def place_order(body: PlaceIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return orders.place(db, user, body.confirmation_id, body.acknowledgements)
+
+
+@router.get("/orders", response_model=OrderList, tags=["orders"])
+def list_orders(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return orders.list_orders(db, user)
+
+
+@router.get("/orders/{order_id}", response_model=OrderOut, tags=["orders"])
+def track_order(order_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return orders.track(db, user, order_id)
+
+
+@router.post("/orders/{order_id}/cancel", response_model=OrderOut, tags=["orders"])
+def cancel_order(order_id: str, body: CancelIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return orders.cancel(db, user, order_id, body.reason)
+
+
+@router.get("/orders/{order_id}/events", tags=["orders"])
+async def order_events(order_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Server-Sent Events: pushes the order every time its status changes (G3)."""
+    user_id = user.id
+    db.commit()  # don't hold a transaction open for the life of the stream
+    with session_scope() as db:  # fail fast with 404 before opening the stream
+        orders.track(db, db.get(User, user_id), order_id)
+
+    async def stream():
+        last = None
+        for _ in range(60 * 30):  # hard stop after ~1 hour
+            with session_scope() as db:
+                o = orders.track(db, db.get(User, user_id), order_id)
+            if o.status != last:
+                last = o.status
+                yield f"event: order\ndata: {o.model_dump_json()}\n\n"
+            else:
+                yield ": keep-alive\n\n"
+            if o.status in ("DELIVERED", "CANCELLED"):
+                break
+            await asyncio.sleep(2)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ------------------------------------------------------------------ eval contract
+class EvalProfile(BaseModel):
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] = "nonveg"
+    allergens: list[str] = []
+    city: str = "Bengaluru"
+    budget: int = Field(500, ge=1, le=1_000_000)
+    address_line: str | None = None
+
+
+@router.post("/eval/token", tags=["eval"])
+def eval_token(body: EvalProfile, db: Session = Depends(get_db)):
+    """Creates a fresh user with this profile and returns an MCP bearer token (required contract)."""
+    if not get_settings().eval_token_enabled:
+        raise HTTPException(404, "Not found")
+    user = users.create_user(
+        db,
+        email=f"eval-{uuid.uuid4().hex[:12]}@eval.twiggy.local",
+        password=secrets.token_urlsafe(24),
+        name="Eval User",
+        diet=body.diet,
+        allergens=body.allergens,
+        city=body.city,
+        default_budget=body.budget,
+        address_line=body.address_line or "",
+        is_eval_user=True,
+    )
+    token = security.create_api_token(db, user, "eval")
+    return {"token": token, "user_id": user.id, "profile": users.profile_out(db, user).model_dump()}
+
+
+# ------------------------------------------------------------------ admin (demo / tests)
+def _require_admin(x_admin_key: str | None = Header(default=None)):
+    key = get_settings().admin_key
+    if not key or not x_admin_key or not secrets.compare_digest(key, x_admin_key):
+        raise HTTPException(404, "Not found")
+
+
+@router.post("/admin/restaurants/{restaurant_id}/open", tags=["admin"], dependencies=[Depends(_require_admin)])
+def set_open(restaurant_id: str, is_open: bool, db: Session = Depends(get_db)):
+    rest = db.get(Restaurant, restaurant_id.upper())
+    if not rest:
+        raise DomainError("RESTAURANT_NOT_FOUND", restaurant_id, http_status=404)
+    rest.is_open = is_open
+    return {"id": rest.id, "is_open": rest.is_open}
+
+
+@router.get("/health", tags=["meta"])
+def health():
+    s = get_settings()
+    return {"ok": True, "service": "twiggy", "mcp": "/mcp", "llm_model": s.llm_model, "llm_configured": bool(s.llm_api_key)}
+

@@ -1,0 +1,177 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, getToken, setToken, streamSSE, type Cart, type GenieEvent, type Order, type Preview, type Profile } from "./api";
+import AuthScreen from "./components/AuthScreen";
+import CartPanel from "./components/CartPanel";
+import Chat, { type ChatItem } from "./components/Chat";
+import { stripMarkdown } from "./components/Markdown";
+import ProfileDrawer from "./components/ProfileDrawer";
+import { speak } from "./voice";
+
+const FINAL = ["DELIVERED", "CANCELLED"];
+const STATUS_TEXT: Record<string, string> = {
+  ACCEPTED: "✅ Restaurant accepted your order",
+  PREPARING: "👩‍🍳 Your food is being prepared",
+  OUT_FOR_DELIVERY: "🛵 Out for delivery",
+  DELIVERED: "🎉 Delivered. Enjoy your meal!",
+  CANCELLED: "❌ Order cancelled",
+};
+
+export default function App() {
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [loading, setLoading] = useState(!!getToken());
+  const [items, setItems] = useState<ChatItem[]>([]);
+  const [cart, setCart] = useState<Cart | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [order, setOrder] = useState<Order | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [speakOn, setSpeakOn] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
+  const conversationId = useRef<string | null>(null);
+
+  const push = (it: ChatItem) => setItems((xs) => [...xs, it]);
+
+  const bootstrap = useCallback(async () => {
+    try {
+      const [p, c, conv, orders] = await Promise.all([
+        api<Profile>("/api/me/profile"),
+        api<Cart>("/api/cart"),
+        api<{ conversation_id: string | null; messages: { role: string; text: string; ui: any }[] }>("/api/genie/conversations/latest"),
+        api<{ orders: Order[] }>("/api/orders"),
+      ]);
+      setProfile(p);
+      setCart(c);
+      conversationId.current = conv.conversation_id;
+      setItems(conv.messages.map((m) => (m.role === "user" ? { kind: "user", text: m.text } : { kind: "assistant", text: m.text })));
+      const active = orders.orders.find((o) => !FINAL.includes(o.status));
+      if (active) setOrder(active);
+    } catch {
+      setToken(null);
+      setProfile(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (getToken()) bootstrap();
+  }, [bootstrap]);
+
+  // G3: live order tracking pushed into the chat over SSE.
+  useEffect(() => {
+    if (!order || FINAL.includes(order.status)) return;
+    const ctrl = new AbortController();
+    let last = order.status;
+    streamSSE(`/api/orders/${order.order_id}/events`, { method: "GET" }, (o: Order) => {
+      setOrder(o);
+      if (o.status !== last) {
+        last = o.status;
+        if (STATUS_TEXT[o.status]) push({ kind: "status", text: `${STATUS_TEXT[o.status]} · ${o.order_id}` });
+      }
+    }, ctrl.signal).catch(() => {});
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [order?.order_id]);
+
+  async function send(text: string) {
+    setBusy(true);
+    push({ kind: "user", text });
+    push({ kind: "trace", steps: [] });
+    const updateTrace = (fn: (t: Extract<ChatItem, { kind: "trace" }>) => Extract<ChatItem, { kind: "trace" }>) =>
+      setItems((xs) => {
+        const idx = xs.map((x) => x.kind).lastIndexOf("trace");
+        if (idx < 0) return xs;
+        const copy = xs.slice();
+        copy[idx] = fn(copy[idx] as Extract<ChatItem, { kind: "trace" }>);
+        return copy;
+      });
+    try {
+      await streamSSE("/api/genie/chat", { method: "POST", body: JSON.stringify({ message: text, conversation_id: conversationId.current }) }, (e: GenieEvent) => {
+        switch (e.type) {
+          case "conversation":
+            conversationId.current = e.id;
+            break;
+          case "tool_call":
+            updateTrace((t) => ({ ...t, steps: [...t.steps, { id: e.id, name: e.name, args: e.args, by: e.by }] }));
+            break;
+          case "tool_result":
+            updateTrace((t) => ({ ...t, steps: t.steps.map((s) => (s.id === e.id ? { ...s, ok: e.ok, summary: e.summary } : s)) }));
+            break;
+          case "cart":
+            setCart(e.cart);
+            setPreview(null);
+            break;
+          case "preview":
+            setPreview(e.preview);
+            break;
+          case "order":
+            setOrder(e.order);
+            setPreview(null);
+            break;
+          case "message":
+            push({ kind: "assistant", text: e.text, quick: e.quick_replies });
+            if (speakOn) speak(stripMarkdown(e.text));
+            break;
+          case "done":
+            updateTrace((t) => ({ ...t, stats: e.stats }));
+            break;
+          case "error":
+            push({ kind: "error", text: e.message });
+            break;
+        }
+      });
+    } catch (err: any) {
+      push({ kind: "error", text: err.message || "Connection problem" });
+    } finally {
+      // drop an empty trace (pure yes/no turns that used no tools)
+      setItems((xs) => xs.filter((x) => !(x.kind === "trace" && x.steps.length === 0)));
+      setBusy(false);
+    }
+  }
+
+  async function cancelOrder(id: string) {
+    try {
+      const o = await api<Order>(`/api/orders/${id}/cancel`, { method: "POST", body: JSON.stringify({ reason: "Cancelled from app" }) });
+      setOrder(o);
+      push({ kind: "status", text: `${STATUS_TEXT.CANCELLED} · ${o.order_id}` });
+    } catch (e: any) {
+      push({ kind: "error", text: e.message });
+    }
+  }
+
+  function logout() {
+    setToken(null);
+    setProfile(null);
+    setItems([]);
+    setCart(null);
+    setPreview(null);
+    setOrder(null);
+    conversationId.current = null;
+  }
+
+  if (loading) return <div className="loading"><span className="spinner" /></div>;
+  if (!profile) return <AuthScreen onAuthed={() => { setLoading(true); bootstrap(); }} />;
+
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="brand"><span className="brand-mark">🧞</span> Twiggy <span>Genie</span></div>
+        <div className="prof-chip" onClick={() => setShowProfile(true)} title="Edit profile">
+          <span className="diet">{profile.diet}</span>
+          {profile.allergens.length > 0 && <span className="muted">no {profile.allergens.join(", ").replace(/_/g, " ")}</span>}
+          <span className="muted">· {profile.city} · ₹{profile.default_budget}</span>
+        </div>
+        <div className="top-actions">
+          <button className={"icon " + (speakOn ? "on" : "")} title="Read replies aloud" onClick={() => setSpeakOn(!speakOn)}>🔊</button>
+          <button className="ghost" onClick={() => setShowProfile(true)}>Profile</button>
+          <button className="ghost" onClick={logout}>Log out</button>
+        </div>
+      </header>
+      <div className="body">
+        <Chat items={items} busy={busy} onSend={send} firstName={profile.name.split(" ")[0]} />
+        <CartPanel cart={cart} preview={preview} order={order} busy={busy}
+          onConfirm={() => send("yes")} onChange={() => send("I want to change something")} onCancelOrder={cancelOrder} />
+      </div>
+      {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} />}
+    </div>
+  );
+}
