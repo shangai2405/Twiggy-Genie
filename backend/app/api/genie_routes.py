@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import current_user
 from app.db import get_db
 from app.genie.agent import Genie
-from app.genie.llm import LLMNotConfigured
+from app.genie.llm import LLMNotConfigured, LLMUnavailable
 from app.models import ChatMessage, Conversation, User
 
 log = logging.getLogger("twiggy.genie")
@@ -57,6 +57,10 @@ async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = D
                 yield _sse(event)
         except Exception as e:  # surface failures in the chat instead of a silent broken stream
             root = _root_cause(e)
+            if isinstance(root, LLMUnavailable):
+                log.warning("genie turn: all models busy (%s)", _error_detail(root.__cause__ or root))
+                yield _sse({"type": "error", "message": str(root)})
+                return
             if isinstance(root, LLMNotConfigured):
                 yield _sse({"type": "error", "message": str(root)})
                 return

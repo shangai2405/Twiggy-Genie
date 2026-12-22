@@ -46,7 +46,10 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     llm_api_key: str = ""
     llm_model: str = "gemini-flash-latest"
-    llm_fallback_models: str = ""            
+    llm_fallback_models: str = ""             # comma-separated; tried in order on 429/5xx
+    llm_request_timeout_seconds: float = 25   # one HTTP call to the provider
+    llm_call_budget_seconds: float = 60       # all retries/fallbacks for one model step
+    llm_max_rounds: int = 3                   # passes over the model list per step
     llm_reasoning_effort: str = "low"         # "" to omit (needed for providers that reject it)
     llm_temperature: float = 0.2
     llm_price_in_per_m: float = 0.0           # USD per 1M input tokens, for eval cost reporting
