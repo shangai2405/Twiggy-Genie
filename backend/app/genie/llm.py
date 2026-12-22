@@ -85,6 +85,10 @@ class LLM:
                 return msg
             except APIStatusError as e:
                 usage.errors.append(f"{model}:{e.status_code}")
+                if e.status_code == 400 and "reasoning_effort" in kwargs:
+                    # Some models reject the reasoning setting; try this model once without it.
+                    kwargs.pop("reasoning_effort")
+                    continue
                 if e.status_code not in RETRYABLE or attempt == attempts - 1:
                     raise
             except APIConnectionError:

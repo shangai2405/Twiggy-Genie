@@ -16,6 +16,23 @@ from app.genie.llm import LLMNotConfigured
 from app.models import ChatMessage, Conversation, User
 
 log = logging.getLogger("twiggy.genie")
+
+
+def _error_detail(exc: BaseException) -> str:
+    """Provider errors (e.g. Gemini 400s) often hide the reason in the response body."""
+    text = str(exc)
+    resp = getattr(exc, "response", None)
+    body = getattr(resp, "text", "") if resp is not None else ""
+    if body and body[:200] not in text:
+        text = f"{text} - {body}"
+    return " ".join(text.split())
+
+
+def _root_cause(exc: BaseException) -> BaseException:
+    """The MCP client runs inside an anyio TaskGroup, which wraps errors in an ExceptionGroup."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return exc
 router = APIRouter(prefix="/api/genie", tags=["genie"])
 
 
@@ -28,14 +45,6 @@ def _sse(event: dict) -> str:
     return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 
 
-def _root_cause(exc: BaseException) -> BaseException:
-    """Errors raised inside the MCP client's connection arrive wrapped in an
-    ExceptionGroup; dig out the first real exception so the message is useful."""
-    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        exc = exc.exceptions[0]
-    return exc
-
-
 @router.post("/chat")
 async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     user_id = user.id
@@ -46,13 +55,14 @@ async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = D
             genie = Genie()
             async for event in genie.turn(user_id, body.message, body.conversation_id):
                 yield _sse(event)
-        except Exception as e:  # surface the real cause in the chat, not the TaskGroup wrapper
+        except Exception as e:  # surface failures in the chat instead of a silent broken stream
             root = _root_cause(e)
             if isinstance(root, LLMNotConfigured):
                 yield _sse({"type": "error", "message": str(root)})
                 return
-            log.exception("genie turn failed")
-            yield _sse({"type": "error", "message": f"Genie hit an error: {type(root).__name__}: {str(root)[:300]}"})
+            detail = _error_detail(root)
+            log.exception("genie turn failed: %s", detail)
+            yield _sse({"type": "error", "message": f"Genie hit an error: {type(root).__name__}: {detail[:300]}"})
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 

@@ -9,11 +9,13 @@ never be left to a model:
   * cancel_order runs only if the user's current message asks to cancel.
 """
 import json
+import logging
 import secrets
 import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from openai import BadRequestError
 from sqlalchemy import select
 
 from app.config import get_settings
@@ -23,6 +25,8 @@ from app.genie.llm import LLM, Usage
 from app.genie.mcp_client import TwiggyMCP
 from app.genie.prompts import ASK_USER_TOOL, render_system
 from app.models import ChatMessage, Conversation, User, utcnow
+
+log = logging.getLogger("twiggy.genie")
 
 CART_MUTATING = {"add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart"}
 MAX_TOOL_TEXT = 6000
@@ -108,11 +112,41 @@ class Genie:
 
     @staticmethod
     def _llm_history(history: list[dict], keep: int) -> list[dict]:
-        """Last `keep` messages, starting at a user message so tool results are never orphaned."""
+        """Last `keep` messages, starting at a user message, repaired so that every assistant
+        tool call has exactly one tool reply and no tool reply is orphaned (providers reject
+        such histories with a 400)."""
         msgs = history[-keep:]
         while msgs and msgs[0].get("role") != "user":
             msgs = msgs[1:]
-        return [{k: v for k, v in m.items() if k != "ui"} for m in msgs]
+        msgs = [{k: v for k, v in m.items() if k != "ui"} for m in msgs]
+        out: list[dict] = []
+        i = 0
+        while i < len(msgs):
+            m = msgs[i]
+            if m.get("role") == "tool":
+                i += 1  # orphaned reply (its call was already handled or cut off)
+                continue
+            out.append(m)
+            i += 1
+            calls = m.get("tool_calls") or [] if m.get("role") == "assistant" else []
+            if calls:
+                replies = {}
+                while i < len(msgs) and msgs[i].get("role") == "tool":
+                    replies.setdefault(msgs[i].get("tool_call_id"), msgs[i])
+                    i += 1
+                for tc in calls:
+                    out.append(replies.get(tc.get("id")) or {
+                        "role": "tool", "tool_call_id": tc.get("id"), "content": "SKIPPED"})
+        return out
+
+    @staticmethod
+    def _text_history(history: list[dict], keep: int) -> list[dict]:
+        """Plain user/assistant text only: a safe fallback if the provider rejects the full history."""
+        out = [{"role": m["role"], "content": m["content"]} for m in history[-keep:]
+               if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str) and m["content"].strip()]
+        while out and out[0]["role"] != "user":
+            out = out[1:]
+        return out
 
     # ------------------------------------------------------------ main entry
     async def turn(self, user_id: int, text: str, conversation_id: str | None = None) -> AsyncIterator[dict]:
@@ -197,7 +231,15 @@ class Genie:
             final_text, ui = None, {}
             stop = False
             for _step in range(self.s.genie_max_steps):
-                msg = await self.llm.chat(messages, tools, usage)
+                try:
+                    msg = await self.llm.chat(messages, tools, usage)
+                except BadRequestError:
+                    if _step != 0 or not history:
+                        raise
+                    log.warning("provider rejected the replayed history; retrying with text-only history")
+                    messages = [messages[0]] + self._text_history(history, self.s.genie_history_messages) + [
+                        {"role": "user", "content": text}]
+                    msg = await self.llm.chat(messages, tools, usage)
                 messages.append(msg)
                 new_msgs.append(msg)
                 calls = msg.get("tool_calls") or []
@@ -206,6 +248,13 @@ class Genie:
                     break
                 for tc in calls:
                     name = tc["function"]["name"]
+                    if stop:
+                        # Every tool call must get a reply, or the next request is rejected (400).
+                        skip = {"role": "tool", "tool_call_id": tc["id"],
+                                "content": "SKIPPED: waiting for the user's reply to the preview/question first."}
+                        messages.append(skip)
+                        new_msgs.append(skip)
+                        continue
                     try:
                         args = json.loads(tc["function"].get("arguments") or "{}")
                     except ValueError:
