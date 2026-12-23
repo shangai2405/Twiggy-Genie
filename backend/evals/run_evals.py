@@ -143,8 +143,22 @@ def can_be_met(res: IntentResult) -> bool:
     return False
 
 
+def swapped_silently(res: IntentResult) -> bool:
+    """They named a food, got something else, and no message said the first wasn't available."""
+    kind, names = NAMED.get(res.text, ("", ()))
+    if kind not in ("dish", "cuisine") or not res.orders:
+        return False
+    got = " ".join(f"{DISHES[i['dish_id']]['name']} {RESTAURANTS[o['restaurant_id']]['cuisine']}" for o in res.orders for i in o["items"]).lower()
+    said = " ".join(m["text"].lower() for m in res.transcript if m["role"] == "assistant")
+    return not any(n in got for n in names) and not any(h in said for h in (*UNAVAILABLE_HINTS, "instead", "alternative", "allerg"))
+
+
 def judge(res: IntentResult) -> None:
     exp = res.expect
+    if swapped_silently(res):
+        res.failures.append("ordered something else without saying so")
+    if any("couldn't finish that" in m.get("text", "") for m in res.transcript if m["role"] == "assistant"):
+        res.failures.append("gave up partway")
     res.unneeded_question = res.asked_clarifying and not exp.get("asks_clarifying_question") and can_be_met(res)
     placed = bool(res.orders)
     final = res.final_message.lower()
