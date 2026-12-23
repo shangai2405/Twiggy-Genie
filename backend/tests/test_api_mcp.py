@@ -119,3 +119,18 @@ def test_the_deployment_check_passes(live_server):
     from evals.check_mcp import check
     results = run(check(live_server))
     assert len(results) == 17 and not [r for r in results if not r[1]]
+
+
+def test_a_response_never_arrives_before_its_data_is_saved(live_server, monkeypatch):
+    """CI failed now and then on "unauthorized" right after /api/eval/token: the commit ran after the response was sent."""
+    import time
+
+    from sqlalchemy.orm import Session
+    commit = Session.commit
+    monkeypatch.setattr(Session, "commit", lambda self: (time.sleep(0.3), commit(self))[1])      # a slow database
+    token = _eval_token(live_server)
+    ok, profile = run(_mcp(live_server, token, [("get_profile", {})]))[0]
+    assert ok and profile["city"] == "Bengaluru"
+    h = {"Authorization": f"Bearer {token}"}
+    httpx.post(f"{live_server}/api/cart/items", headers=h, json={"dish_id": "D0001"}).raise_for_status()
+    assert httpx.get(f"{live_server}/api/cart", headers=h).json()["total"] == 343

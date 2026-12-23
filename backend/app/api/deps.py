@@ -2,7 +2,7 @@ from fastapi import Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
 from app import security
-from app.db import get_db
+from app.db import DbSession
 from app.models import User
 
 
@@ -12,7 +12,7 @@ def bearer_token(authorization: str | None = Header(default=None)) -> str:
     return authorization.split(" ", 1)[1].strip()
 
 
-def current_user(token: str = Depends(bearer_token), db: Session = Depends(get_db)) -> User:
+def current_user(token: str = Depends(bearer_token), db: Session = DbSession) -> User:
     """Web JWT (from /api/auth/login) or an MCP API token both work for REST."""
     if token.startswith(security.API_TOKEN_PREFIX):
         uid = security.user_id_for_api_token(db, token)

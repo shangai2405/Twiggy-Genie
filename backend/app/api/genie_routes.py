@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
-from app.db import get_db
+from app.db import DbSession
 from app.genie.agent import Genie
 from app.genie.llm import LLMNotConfigured, LLMUnavailable
 from app.models import ChatMessage, Conversation, User
@@ -70,7 +70,7 @@ def _sse(event: dict) -> str:
 
 
 @router.post("/chat")
-async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = DbSession):
     user_id = user.id
     db.commit()  # release the request's transaction before a long-lived stream starts
 
@@ -103,7 +103,7 @@ async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = D
 
 
 @router.get("/conversations/latest")
-def latest_conversation(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def latest_conversation(user: User = Depends(current_user), db: Session = DbSession):
     """Visible chat history (user + assistant text, with preview/order cards) for reloading the page."""
     conv = db.scalar(select(Conversation).where(Conversation.user_id == user.id).order_by(Conversation.updated_at.desc()).limit(1))
     if not conv:

@@ -270,7 +270,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 124 tests, SQLite
+cd backend && pytest -q                                   # 125 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 

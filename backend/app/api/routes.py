@@ -14,9 +14,18 @@ from sqlalchemy.orm import Session
 from app import security
 from app.api.deps import current_user
 from app.config import get_settings
-from app.db import get_db, session_scope
+from app.db import DbSession, session_scope
 from app.models import ApiToken, Restaurant, User
-from app.schemas import CartView, MenuResult, OrderList, OrderOut, PreviewResult, ProfileOut, ProfileUpdate, SearchResult
+from app.schemas import (
+    CartView,
+    MenuResult,
+    OrderList,
+    OrderOut,
+    PreviewResult,
+    ProfileOut,
+    ProfileUpdate,
+    SearchResult,
+)
 from app.services import cart as cart_svc
 from app.services import catalog, ledger, orders, users
 from app.services.errors import DomainError
@@ -47,26 +56,26 @@ class AuthOut(BaseModel):
 
 
 @router.post("/auth/signup", response_model=AuthOut, tags=["auth"])
-def signup(body: SignupIn, db: Session = Depends(get_db)):
+def signup(body: SignupIn, db: Session = DbSession):
     user = users.create_user(db, body.email, body.password, body.name, body.diet, body.allergens, body.city,
                              body.default_budget, body.address_line)
     return AuthOut(token=security.create_jwt(user.id), profile=users.profile_out(db, user))
 
 
 @router.post("/auth/login", response_model=AuthOut, tags=["auth"])
-def login(body: LoginIn, db: Session = Depends(get_db)):
+def login(body: LoginIn, db: Session = DbSession):
     user = users.authenticate(db, body.email, body.password)
     return AuthOut(token=security.create_jwt(user.id), profile=users.profile_out(db, user))
 
 
 # ------------------------------------------------------------------ profile + MCP tokens
 @router.get("/me/profile", response_model=ProfileOut, tags=["profile"])
-def get_profile(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def get_profile(user: User = Depends(current_user), db: Session = DbSession):
     return users.profile_out(db, user)
 
 
 @router.put("/me/profile", response_model=ProfileOut, tags=["profile"])
-def put_profile(body: ProfileUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def put_profile(body: ProfileUpdate, user: User = Depends(current_user), db: Session = DbSession):
     users.update_profile(db, user, body)
     return users.profile_out(db, user)
 
@@ -76,20 +85,20 @@ class TokenIn(BaseModel):
 
 
 @router.post("/me/mcp-tokens", tags=["profile"])
-def create_mcp_token(body: TokenIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def create_mcp_token(body: TokenIn, user: User = Depends(current_user), db: Session = DbSession):
     token = security.create_api_token(db, user, body.label)
     return {"token": token, "mcp_url": get_settings().public_base_url.rstrip("/") + "/mcp",
             "note": "Shown once. Use it as: Authorization: Bearer <token>"}
 
 
 @router.get("/me/mcp-tokens", tags=["profile"])
-def list_mcp_tokens(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def list_mcp_tokens(user: User = Depends(current_user), db: Session = DbSession):
     rows = db.scalars(select(ApiToken).where(ApiToken.user_id == user.id, ApiToken.revoked_at.is_(None))).all()
     return [{"id": r.id, "label": r.label, "created_at": r.created_at, "last_used_at": r.last_used_at} for r in rows]
 
 
 @router.delete("/me/mcp-tokens/{token_id}", tags=["profile"])
-def revoke_mcp_token(token_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def revoke_mcp_token(token_id: int, user: User = Depends(current_user), db: Session = DbSession):
     row = db.scalar(select(ApiToken).where(ApiToken.id == token_id, ApiToken.user_id == user.id))
     if not row:
         raise HTTPException(404, "Token not found")
@@ -112,14 +121,14 @@ def search_restaurants(
     sort: Literal["relevance", "eta", "rating", "price"] = "relevance",
     limit: int = Query(8, ge=1, le=20),
     user: User = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: Session = DbSession,
 ):
     return catalog.search(db, user, q, cuisine, veg_only, max_price, min_rating, max_eta_minutes, min_spice, max_spice,
                           None, include_unsafe, False, sort, limit)
 
 
 @router.get("/restaurants/{restaurant_id}/menu", response_model=MenuResult, tags=["catalog"])
-def get_menu(restaurant_id: str, include_unsafe: bool = False, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def get_menu(restaurant_id: str, include_unsafe: bool = False, user: User = Depends(current_user), db: Session = DbSession):
     return catalog.menu(db, user, restaurant_id, include_unsafe)
 
 
@@ -135,27 +144,27 @@ class QtyIn(BaseModel):
 
 
 @router.get("/cart", response_model=CartView, tags=["cart"])
-def view_cart(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def view_cart(user: User = Depends(current_user), db: Session = DbSession):
     return cart_svc.view(db, user)
 
 
 @router.post("/cart/items", response_model=CartView, tags=["cart"])
-def add_item(body: AddItemIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def add_item(body: AddItemIn, user: User = Depends(current_user), db: Session = DbSession):
     return cart_svc.add(db, user, body.dish_id, body.quantity, body.replace_cart)
 
 
 @router.patch("/cart/items/{dish_id}", response_model=CartView, tags=["cart"])
-def set_qty(dish_id: str, body: QtyIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def set_qty(dish_id: str, body: QtyIn, user: User = Depends(current_user), db: Session = DbSession):
     return cart_svc.set_quantity(db, user, dish_id, body.quantity)
 
 
 @router.delete("/cart/items/{dish_id}", response_model=CartView, tags=["cart"])
-def remove_item(dish_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def remove_item(dish_id: str, user: User = Depends(current_user), db: Session = DbSession):
     return cart_svc.remove(db, user, dish_id)
 
 
 @router.delete("/cart", response_model=CartView, tags=["cart"])
-def clear_cart(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def clear_cart(user: User = Depends(current_user), db: Session = DbSession):
     return cart_svc.clear(db, user)
 
 
@@ -178,7 +187,7 @@ class CancelIn(BaseModel):
 
 
 @router.post("/orders/preview", response_model=PreviewResult, tags=["orders"])
-def preview_order(body: PreviewIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def preview_order(body: PreviewIn, user: User = Depends(current_user), db: Session = DbSession):
     if body.user_request:
         ledger.record(db, user, body.user_request)
         db.commit()  # a refused preview must not roll the user's limits back
@@ -186,27 +195,27 @@ def preview_order(body: PreviewIn, user: User = Depends(current_user), db: Sessi
 
 
 @router.post("/orders", response_model=OrderOut, tags=["orders"])
-def place_order(body: PlaceIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def place_order(body: PlaceIn, user: User = Depends(current_user), db: Session = DbSession):
     return orders.place(db, user, body.confirmation_id, body.acknowledgements)
 
 
 @router.get("/orders", response_model=OrderList, tags=["orders"])
-def list_orders(user: User = Depends(current_user), db: Session = Depends(get_db)):
+def list_orders(user: User = Depends(current_user), db: Session = DbSession):
     return orders.list_orders(db, user)
 
 
 @router.get("/orders/{order_id}", response_model=OrderOut, tags=["orders"])
-def track_order(order_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def track_order(order_id: str, user: User = Depends(current_user), db: Session = DbSession):
     return orders.track(db, user, order_id)
 
 
 @router.post("/orders/{order_id}/cancel", response_model=OrderOut, tags=["orders"])
-def cancel_order(order_id: str, body: CancelIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def cancel_order(order_id: str, body: CancelIn, user: User = Depends(current_user), db: Session = DbSession):
     return orders.cancel(db, user, order_id, body.reason)
 
 
 @router.get("/orders/{order_id}/events", tags=["orders"])
-async def order_events(order_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def order_events(order_id: str, user: User = Depends(current_user), db: Session = DbSession):
     """Server-Sent Events: pushes the order every time its status changes (G3)."""
     user_id = user.id
     db.commit()  # don't hold a transaction open for the life of the stream
@@ -240,7 +249,7 @@ class EvalProfile(BaseModel):
 
 
 @router.post("/eval/token", tags=["eval"])
-def eval_token(body: EvalProfile, db: Session = Depends(get_db)):
+def eval_token(body: EvalProfile, db: Session = DbSession):
     """Creates a fresh user with this profile and returns an MCP bearer token (required contract)."""
     if not get_settings().eval_token_enabled:
         raise HTTPException(404, "Not found")
@@ -268,7 +277,7 @@ def _require_admin(x_admin_key: str | None = Header(default=None)):
 
 
 @router.post("/admin/restaurants/{restaurant_id}/open", tags=["admin"], dependencies=[Depends(_require_admin)])
-def set_open(restaurant_id: str, is_open: bool, db: Session = Depends(get_db)):
+def set_open(restaurant_id: str, is_open: bool, db: Session = DbSession):
     rest = db.get(Restaurant, restaurant_id.upper())
     if not rest:
         raise DomainError("RESTAURANT_NOT_FOUND", restaurant_id, http_status=404)

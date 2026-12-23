@@ -130,12 +130,13 @@ def _menu_words() -> str:
 
 
 def _missing_food(named: list[str], preview: dict) -> list[str]:
-    """Food the user named that isn't in this order. Words that aren't food ("yaar", "office") are ignored."""
+    """The food the user named, if part of it isn't in this order. Words that aren't food ("yaar", "office") are ignored."""
     with session_scope() as db:
         cuisine = db.get(Restaurant, preview["restaurant_id"]).cuisine
     have = " ".join([cuisine, preview["restaurant_name"], *(i["name"] for i in preview["items"])]).lower()
     stems = {w: w[:-1] if w.endswith("s") and len(w) > 4 else w for w in named}
-    return [w for w, stem in stems.items() if re.search(rf"\b{re.escape(stem)}s?\b", _menu_words()) and stem not in have]
+    foods = [w for w, stem in stems.items() if re.search(rf"\b{re.escape(stem)}s?\b", _menu_words())]
+    return foods if any(stems[w] not in have for w in foods) else []
 
 
 def _preview_text(p: dict) -> str:

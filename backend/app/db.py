@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from fastapi import Depends
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -54,6 +55,10 @@ def session_scope() -> Iterator[Session]:
 
 
 def get_db() -> Iterator[Session]:
-    """FastAPI dependency."""
     with session_scope() as db:
         yield db
+
+
+# FastAPI dependency. scope="function" commits before the response goes out. By default the code after `yield` runs once
+# the response has been sent, so a client could use a token or a cart a moment before it existed in the database.
+DbSession = Depends(get_db, scope="function")

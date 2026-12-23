@@ -176,7 +176,9 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
 - **One hung model cost 25 seconds per step.** That evening the main Gemini model accepted requests and never answered, so single replies took up to 106 s. Failover only reacted to errors. **Fix:** after 6 s without an answer the next model starts alongside, and the first answer wins.
 - **The parser invented limits.** It scored 100% precision on the first held-out set, but on phrases written to break it that fell to 58%: "budget 300-400" became 300, "a veg manchurian" became "the user is vegetarian". 20,000 random combinations then found "Kadai Paneer, gluten free" read as "no paneer". **Fix:** each one, plus a second held-out set to measure honestly afterwards.
 
-**Infrastructure and UI, from earlier runs:**
+**Infrastructure and UI:**
+
+- **A token could arrive before it existed.** CI failed now and then with "unauthorized" on the first call after `/api/eval/token`. FastAPI runs a dependency's code after `yield` once the response has been sent, and that is where the commit was, so a fast client could be ahead of the database. **Fix:** `Depends(get_db, scope="function")` commits first; a test with a slowed-down commit guards it.
 
 - **"database is locked" on every chat turn** (found by the first eval dry run, not by unit tests). The chat endpoint's auth dependency updated the token's `last_used_at`, which opened a write transaction. Its session stayed open for the whole streaming response, so Genie's own writes waited and timed out. **Fix:** commit the request session before streaming starts (chat and order-tracking SSE), and enable SQLite WAL mode with a busy timeout. The lesson: unit tests called `Genie.turn()` directly, but only an end-to-end run over HTTP exercised the real request lifecycle.
 - **Eval judge too lenient on intent 5** ("order 10 paneer biryanis"). The first version passed any small order. There is no paneer biryani in Pune in this dataset, so the right behaviour is to explain and offer an alternative, or ask again if the alternative goes above ₹2,000. **Fix:** success now requires the re-confirmation or an explanation.
