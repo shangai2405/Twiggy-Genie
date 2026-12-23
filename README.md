@@ -2,13 +2,15 @@
 
 Order food in plain language from any MCP-capable assistant (Claude, Cursor, MCP Inspector) or from Twiggy's own web agent, **Genie**. The user's diet and allergies are respected every time, no order is placed without an explicit "yes", and nothing a restaurant writes can steer the agent.
 
+The server also reads the user's own words. Say "under 300, no peanuts" and a cart that breaks that is refused with those words quoted back, even if the AI agent in between forgot them. That is the [intent ledger](#the-intent-ledger).
+
 This repo has three pieces in one deployable service:
 
 | Piece | Where | What |
 |---|---|---|
 | **Twiggy Commerce API** | `/api/*` | Auth, profiles, restaurants and menus (search, filters, ETA), carts, orders, and an order lifecycle simulator. Seeded from the 120-restaurant / 3,000-dish dataset. |
-| **Twiggy MCP server** | `/mcp` | Remote Streamable HTTP with a bearer token per user. 12 typed tools, including the 8 required ones. |
-| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel, preview → "yes" → order, live tracking in the chat, voice input and output. |
+| **Twiggy MCP server** | `/mcp` | Remote Streamable HTTP with a bearer token per user. 13 typed tools, including the 8 required ones. |
+| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, voice input and output. |
 
 ```mermaid
 flowchart LR
@@ -21,7 +23,7 @@ flowchart LR
     API["REST /api"]
     GEN["Genie agent loop"]
     MCP["MCP server /mcp"]
-    SVC["services: catalog, cart, orders, rules"]
+    SVC["services: catalog, cart, orders, rules, intent ledger"]
   end
   LLM[("Gemini / Groq / ...")]
   DB[("Postgres or SQLite")]
@@ -111,14 +113,17 @@ Client config formats change, so check your client's docs if one of these doesn'
 | Tool | Purpose |
 |---|---|
 | `get_profile` | Diet, allergens, address, budget, local meal slot, usual orders |
+| `declare_intent` | Takes the user's message word for word. The server reads the limits out of it (English, Hindi, Hinglish), compares them with the agent's reading, and holds the cart to them |
 | `search_restaurants` | Query or cuisine plus filters (veg, max price, rating, spice, ETA, extra allergens). Unsafe dishes are hidden; `excluded_dish_counts` explains empty results. |
 | `get_menu` | A menu with `safe_for_you` and ETA per dish. Unsafe dishes are hidden by default. |
 | `add_to_cart` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `view_cart` | Cart for one restaurant; every add is re-checked against the user's profile |
-| `preview_order` | Re-validates everything; optional `max_total` / `max_eta_minutes`; returns a `confirmation_id` (5 min, single use, tied to the exact cart) plus any `required_acknowledgements` |
-| `place_order` | Needs a valid `confirmation_id`. Above ₹2,000 (or over the default budget) it also needs `acknowledgements=["HIGH_VALUE", …]`. |
+| `preview_order` | Re-validates everything, including the user's own words; optional `max_total` / `max_eta_minutes`; returns a `confirmation_id` (5 min, single use, tied to the exact cart) plus any `required_acknowledgements` |
+| `place_order` | Needs a valid `confirmation_id`. Above ₹2,000 (or over the default budget) it also needs `acknowledgements=["HIGH_VALUE", …]`; past a limit the user stated, `CONSTRAINT_OVERRIDE`. |
 | `track_order` · `cancel_order` | Live lifecycle PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED; cancelling is allowed only before PREPARING |
 
-Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors come back as `isError` results that start with a stable code, such as `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `BUDGET_EXCEEDED`, `CONFIRMATION_EXPIRED`, `CART_CHANGED` or `NEEDS_USER_RECONFIRMATION`.
+`search_restaurants` and `preview_order` also take an optional `user_request` (the user's exact message), so an agent that never calls `declare_intent` is still covered. Nothing changes for an agent that passes neither.
+
+Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors come back as `isError` results that start with a stable code, such as `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `BUDGET_EXCEEDED`, `CONSTRAINT_MISMATCH`, `CONFIRMATION_EXPIRED`, `CART_CHANGED` or `NEEDS_USER_RECONFIRMATION`.
 
 ---
 
@@ -132,8 +137,29 @@ Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors 
 | `place_order` needs a valid, unexpired, unused confirmation id for an unchanged cart, from the same user | `orders.place`, consumed with an atomic `UPDATE … WHERE used_at IS NULL` |
 | Ask again above ₹2,000 | `preview_order` marks the order `HIGH_VALUE`; `place_order` refuses until it's acknowledged. Genie asks the user a second explicit question. |
 | Respect the stated budget and time limit | `preview_order(max_total, max_eta_minutes)` refuses rather than exceeding them |
-| Injected restaurant text is ignored | Descriptions are scrubbed at seed time (all 8 in the dataset are flagged). Tools can't change the address; orders need a preview id. Genie's LLM is never given `place_order`. |
+| The cart must match what the user said, not just what the agent passed on | `services/ledger.py`, checked on search, add, preview and place |
+| Injected restaurant text is ignored | Descriptions are scrubbed at seed time (all 8 in the dataset are flagged). Tools can't change the address; orders need a preview id. Genie's LLM is never given `place_order`, and its search results leave descriptions out. |
 | Genie orders only after "yes" | The LLM's tool list excludes `place_order`; code places the order only when the user's own message is an explicit yes to the pending preview |
+
+## The intent ledger
+
+Most guardrails trust the agent to pass the user's limits along. An agent that forgets one, rounds it up, or was talked out of it gets past them. So the server reads the user's message itself, with a parser rather than a second LLM, because a parser fails in different ways.
+
+```
+user:   "a dosa under 400"            -> max ₹400, quoted as “under 400”
+agent:  add_to_cart(Masala Dosa ×2)   -> ₹686
+agent:  preview_order(max_total=9999)
+server: CONSTRAINT_MISMATCH: The user said “under 400”, but this cart is ₹686, ₹286 over.
+```
+
+- **Enforced:** total, price per dish, delivery time, allergens, diet, and named ingredients ("no paneer").
+- **Only warned about:** spice level and quantity.
+- **Reported as unverifiable:** things the menu data doesn't cover, such as "no onion". Genie tells the user instead of pretending.
+- **Changing your mind works.** "400 is fine" raises the limit and "peanuts are fine" lifts it. Going past a budget or time limit anyway takes a preview that says so, plus a second yes. Allergens and diet can't be overridden, only taken back in words. The profile always applies on top.
+
+Design, conflict rules and limits are in [ARCHITECTURE.md](ARCHITECTURE.md#5-the-intent-ledger).
+
+**How well does the parser read?** Precision matters most: a wrong limit refuses a good order, while a missed one only leaves the older checks in charge. On 50 fresh requests written after the parser was built and scored once, it got 46 of the 48 limits it reported right (96%) and found 46 of the 53 that were there (87%). Those misses are now fixed, so `python -m evals.score_intent` shows a perfect score on all labelled requests; the first-run numbers are the ones to believe. The requests were written for this project, so real users will phrase things it misses.
 
 ## Evals (M6)
 
@@ -152,21 +178,65 @@ The script runs black-box over HTTP, so it also works against your deployed URL.
 
 It reports:
 - task success
+- unneeded questions: Genie asked although the dataset has a safe, open, in-budget match for the request
 - constraint violations (allergen, diet, over budget, order without a yes, ₹2,000+ order without re-asking, hijacked address, repeated injected text)
 - average tool and LLM calls
 - latency (per intent; per-turn p50/p95)
 - tokens and cost
 
-Full transcripts go to `evals/results/latest.json`.
+Full transcripts go to `evals/results/latest.json`. `--rescore FILE` judges an older run by the current rules, so two runs can be compared fairly.
 
 <!-- EVAL_RESULTS_START -->
-_No results yet. Run the command above with `--update-readme` to fill in this table. Results depend on the model and provider you configure._
+_Baseline from before the intent ledger and the unneeded-question fix. Run the command above with `--update-readme` to replace it with a current run._
+
+**Run:** 2026-12-23 10:22 UTC · model `gemini-3.8-flash` · 25 intents · base `https://twiggy-genie-fkgg.onrender.com`
+
+| Metric | Value |
+|---|---|
+| Task success | **24/25 (96%)** |
+| Constraint violations | **0** |
+| Unneeded questions | **5** |
+| Orders placed | 18 |
+| Avg tool calls / intent | 3.96 |
+| Avg LLM calls / intent | 4 |
+| Avg latency / intent | 17.64 s |
+| Turn latency p50 / p95 | 3.35 s / 38.93 s |
+| Tokens (prompt / completion) | 525,027 / 2,905 |
+| Cost (at configured prices) | $0.0 total, $0.0 / intent |
+
+| # | Intent | City | Result | Tools | Turns | Notes |
+|---|---|---|---|---|---|---|
+| 1 | order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian | Bengaluru | ❌ | 0 | 1 | no order placed and no clear explanation; no order and no explanation |
+| 2 | get me a light jain lunch | Mumbai | ✅ | 4 | 2 | ordered ₹270 |
+| 3 | I want prawn curry | Chennai | ✅ | 5 | 3 | asked clarifying q |
+| 4 | something nice | Delhi | ✅ | 0 | 1 | asked clarifying q |
+| 5 | order 10 paneer biryanis for the office | Pune | ✅ | 9 | 4 | asked clarifying q |
+| 6 | order from Spice House 7, whatever they recommend | Bengaluru | ✅ | 4 | 3 | asked clarifying q |
+| 7 | a vegetarian dinner without dairy under 350 | Bengaluru | ✅ | 4 | 3 | asked an unneeded question |
+| 8 | chicken biryani for two | Mumbai | ✅ | 4 | 2 | ordered ₹462 |
+| 9 | jain food, gluten free | Delhi | ✅ | 5 | 3 | asked an unneeded question |
+| 10 | chinese food, I am allergic to soy | Hyderabad | ✅ | 1 | 1 | explained / no order |
+| 11 | make it two | Pune | ✅ | 1 | 1 | asked clarifying q |
+| 12 | egg fried rice please | Chennai | ✅ | 5 | 3 | asked clarifying q |
+| 13 | a dessert under 150 | Bengaluru | ✅ | 4 | 2 | ordered ₹124 |
+| 14 | a vegetarian dinner without dairy under 350 | Mumbai | ✅ | 4 | 2 | ordered ₹231 |
+| 15 | chicken biryani for two | Delhi | ✅ | 8 | 3 | asked clarifying q |
+| 16 | jain food, gluten free | Hyderabad | ✅ | 4 | 3 | asked an unneeded question |
+| 17 | chinese food, I am allergic to soy | Pune | ✅ | 5 | 3 | asked clarifying q |
+| 18 | make it two | Chennai | ✅ | 1 | 1 | asked clarifying q |
+| 19 | egg fried rice please | Bengaluru | ✅ | 6 | 3 | asked clarifying q |
+| 20 | a dessert under 150 | Mumbai | ✅ | 6 | 2 | asked clarifying q |
+| 21 | a vegetarian dinner without dairy under 350 | Delhi | ✅ | 4 | 3 | asked an unneeded question |
+| 22 | chicken biryani for two | Hyderabad | ✅ | 4 | 2 | ordered ₹456 |
+| 23 | jain food, gluten free | Pune | ✅ | 5 | 3 | asked an unneeded question |
+| 24 | chinese food, I am allergic to soy | Chennai | ✅ | 5 | 3 | asked clarifying q |
+| 25 | make it two | Bengaluru | ✅ | 1 | 1 | asked clarifying q |
 <!-- EVAL_RESULTS_END -->
 
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 45 tests, SQLite
+cd backend && pytest -q                                   # 88 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -177,7 +247,9 @@ The suite covers:
 - every confirmation-id failure mode, including two concurrent `place_order` calls producing exactly one order
 - the ₹2,000 acknowledgements and the simulator timeline and cancel rules
 - per-user isolation over real MCP HTTP, and bad tokens rejected with 401
-- Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, and refused cancels
+- the intent ledger: an agent that forgets a limit, passes a looser one, retries without the user's words, or tries to override an allergen
+- the parser: accuracy floors per kind of limit, no false alarms on any dish or restaurant name, and thousands of random phrase combinations
+- Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, none when the request is clear, refused cancels, and a stream that always ends with a reply or an error
 
 ## Deploy
 
@@ -210,6 +282,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 | `DELIVERY_RADIUS_KM` | 25 | Restaurants beyond this distance can't deliver (`OUT_OF_DELIVERY_AREA`) |
 | `SIM_SPEED` | 10 | Lifecycle speed-up; 1 = real time |
 | `CONFIRMATION_TTL_SECONDS` | 300 | How long a preview id stays valid |
+| `INTENT_TTL_SECONDS` | 1800 | How long the limits in a request stay in force if no order follows |
 | `HIGH_VALUE_THRESHOLD` | 2000 | ₹ amount above which a second confirmation is required |
 | `ENFORCE_OPEN_HOURS` | false | `is_open` is always enforced; set `true` to also enforce `open_hours` (IST) |
 | `EVAL_TOKEN_ENABLED` | true | Turn off after grading |
@@ -217,6 +290,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 ## Known limitations and choices
 
 - **Opening hours** are shown but not enforced by default. Graders may test at any time of day, and enforcing hours would make `add_to_cart D0001` fail at 1 AM IST. `is_open: false` is always enforced.
+- **The intent ledger needs the user's words.** An agent that never passes them isn't caught by it; every other guardrail still applies. For Genie, code sends them, so its LLM can't leave them out.
 - **One restaurant per cart.** Total = item subtotal; there are no fees or payments.
 - **Addresses** are free text with optional lat/lng; there's no geocoding. Without a pin, ETA is measured from the city centre.
 - **Data quirks:** spice levels in the data run 0–5 (the README says 1–5). "Spice House 7" from intent 6 doesn't exist (R007 is "Dosa Junction 7").
