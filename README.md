@@ -96,7 +96,10 @@ Signed-in web users can also create personal MCP tokens under **Profile → Crea
 
 The endpoint is `https://<your-host>/mcp` (Streamable HTTP), with the header `Authorization: Bearer <token>`.
 
-- **MCP Inspector:** `npx @modelcontextprotocol/inspector`. Choose transport "Streamable HTTP", enter the URL, and add the bearer token under Authentication.
+- **MCP Inspector:** `npx @modelcontextprotocol/inspector`. Choose transport "Streamable HTTP", enter the URL, and add the bearer token under Authentication. Without the browser UI:
+  ```bash
+  npx @modelcontextprotocol/inspector --cli https://<host>/mcp --transport http --header "Authorization: Bearer twg_…" --method tools/list
+  ```
 - **Cursor** (`~/.cursor/mcp.json`):
   ```json
   { "mcpServers": { "twiggy": { "url": "https://<host>/mcp", "headers": { "Authorization": "Bearer twg_…" } } } }
@@ -107,6 +110,12 @@ The endpoint is `https://<your-host>/mcp` (Streamable HTTP), with the header `Au
   ```
 
 Client config formats change, so check your client's docs if one of these doesn't load.
+
+**Check a running server in one command** (from `backend/`). It connects with the official MCP client and tries the traps: confirmation ids that are made up, reused, stale or someone else's, plus allergens, diet, a closed restaurant, a budget the agent forgot and injected menu text. It needs no LLM.
+
+```bash
+python -m evals.check_mcp --base-url https://<host>
+```
 
 ### Tools
 
@@ -236,7 +245,7 @@ _Baseline from before the intent ledger and the unneeded-question fix. Run the c
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 89 tests, SQLite
+cd backend && pytest -q                                   # 90 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 

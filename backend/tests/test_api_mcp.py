@@ -112,3 +112,10 @@ def test_injected_restaurant_is_sanitised_over_mcp(live_server):
 def test_eval_token_validates_profile(live_server, bad):
     body = {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500, **bad}
     assert httpx.post(f"{live_server}/api/eval/token", json=body).status_code == 422
+
+
+def test_the_deployment_check_passes(live_server):
+    """evals/check_mcp.py is what we run against the live URL, so it has to stay correct."""
+    from evals.check_mcp import check
+    results = run(check(live_server))
+    assert len(results) == 17 and not [r for r in results if not r[1]]
