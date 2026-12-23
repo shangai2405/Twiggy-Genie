@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { Cart, CartLine, Constraint, Order, Person, Preview } from "../api";
+import type { Cart, CartLine, Constraint, Kitchen, Order, Person, Preview } from "../api";
 import { personTint, Plate, VegMark } from "../food";
 
 const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
@@ -83,12 +83,26 @@ const Dishes = ({ people, items }: { people?: Person[]; items: CartLine[] }) =>
     </ul>
   );
 
-function Road({ order }: { order: Order }) {
-  const reached = STEPS.reduce((n, s, i) => (order.timeline.find((t) => t.status === s)?.reached ? i : n), 0);
+function Road({ steps, at, go = at }: { steps: string[]; at: number; go?: number }) {
   return (
-    <div className="road" style={{ ["--go" as string]: reached / (STEPS.length - 1) }}>
+    <div className="road" style={{ ["--go" as string]: go / (steps.length - 1) }}>
       <div className="lane"><span className="rider" aria-hidden="true">🛵</span></div>
-      <ol>{STEPS.map((s, i) => <li key={s} className={i < reached ? "past" : i === reached ? "now" : ""} aria-current={i === reached ? "step" : undefined}>{LABEL[s]}</li>)}</ol>
+      <ol>{steps.map((s, i) => <li key={i} className={i < at ? "past" : i === at ? "now" : ""} aria-current={i === at ? "step" : undefined}>{s}</li>)}</ol>
+    </div>
+  );
+}
+
+const AT: Record<string, number> = { PLACED: 0, ACCEPTED: 1, PREPARING: 2, READY: 2, PICKED_UP: 3, DELIVERED: 4 };
+
+/** One restaurant's own timeline, when the order uses two. */
+function KitchenRoad({ kitchen: k }: { kitchen: Kitchen }) {
+  const packed = k.status === "READY";
+  const note = k.status === "PREPARING" ? (k.minutes_to_ready ? `ready in ${k.minutes_to_ready} min` : "almost ready") : packed ? "waiting for the rider" : k.status === "PICKED_UP" ? "with the rider" : "";
+  return (
+    <div className="kitchen">
+      <div className="kitchen-head"><strong>{k.name}</strong><span>{note}</span></div>
+      <p>{k.dishes.join(", ")}</p>
+      <Road steps={["Placed", "Accepted", packed ? "Packed" : "Cooking", "On the way", "Delivered"]} at={AT[k.status] ?? 0} go={packed ? 2.45 : undefined} />
     </div>
   );
 }
@@ -121,9 +135,10 @@ export default function CartPanel({ cart, unchecked, preview, order, busy, open,
   const ticket = order && (
     <section className={`ticket ${order.status.toLowerCase()}`}>
       <h3>{order.status === "CANCELLED" ? "Order cancelled" : order.status === "DELIVERED" ? "Delivered, enjoy! 🎉" : `Arriving in about ${order.minutes_remaining} min`}</h3>
-      <p>{order.restaurant_name}, ₹{order.total}</p>
+      <p>{order.kitchens?.length ? "Two restaurants, one rider" : order.restaurant_name}, ₹{order.total}</p>
       <p>Order {order.order_id}</p>
-      {order.status !== "CANCELLED" && <Road order={order} />}
+      {order.status !== "CANCELLED" && (order.kitchens?.length ? order.kitchens.map((k) => <KitchenRoad key={k.id} kitchen={k} />)
+        : <Road steps={STEPS.map((s) => LABEL[s])} at={STEPS.indexOf(order.status)} />)}
       {order.status !== "CANCELLED" && !bill && <Dishes people={order.people} items={order.items} />}
       {live && order.can_cancel && <button className="plain" onClick={() => onCancelOrder(order.order_id)}>Cancel order</button>}
     </section>

@@ -143,8 +143,12 @@ def _audit(user: User, people: list[PlanPersonIn], text: str) -> tuple[list[dict
     each = min((int((m.group(1) or m.group(2)).replace(",", "")) for m in _EACH_RE.finditer(text or "")), default=0)     # "₹200 each"
     each = each if each >= intent.MIN_PLAUSIBLE_PRICE else None
     freely = bool(_FREELY_RE.search(text or ""))
+    amounts = {int(n.replace(",", "")) for n in re.findall(r"\d[\d,]*", text or "")}
     for p in people:
         you = who_is(user, p.name) == "you"
+        if p.max_price and text and p.max_price not in amounts:        # e.g. the profile's budget, passed on as if they had said it
+            notes.append(f"₹{p.max_price} for {p.name} isn't in the user's words, so it was ignored.")
+            p = p.model_copy(update={"max_price": None})
         try:
             allergens = rules.normalize_allergens(p.allergens)
         except ValueError as e:
@@ -176,28 +180,61 @@ def _audit(user: User, people: list[PlanPersonIn], text: str) -> tuple[list[dict
 
 
 # ------------------------------------------------------------------ planning
-def route(user: User, rests: list[Restaurant]) -> int:
-    """Minutes on the road for one rider: the quicker of the two orders when there are two pickups."""
-    ulat, ulng = user_point(user)
-    legs = []
+def routes(user: User, rests: list[Restaurant]) -> list[dict[str, int]]:
+    """One rider, one or two pickups. For each order of pickups: minutes from leaving a kitchen to the user's door, by restaurant.
+    A dish arrives prep + those minutes after the order, so the order's ETA is the largest of these."""
+    out = []
     for path in itertools.permutations(rests):
-        stops = [(r.lat, r.lng) for r in path] + [(ulat, ulng)]
-        legs.append(sum(geo.travel_minutes(geo.haversine_km(*a, *b)) for a, b in itertools.pairwise(stops)))
-    return min(legs)
+        minutes, stop, after = 0, user_point(user), {}
+        for r in reversed(path):
+            minutes += geo.travel_minutes(geo.haversine_km(r.lat, r.lng, *stop))
+            after[r.id], stop = minutes, (r.lat, r.lng)
+        out.append(after)
+    return out
+
+
+def trip(user: User, dishes: list[Dish]) -> tuple[int, list[dict]]:
+    """(ETA, stops): the quicker order of pickups, and for each kitchen when its food is ready and when the rider takes it.
+    The rider comes just in time, so nothing waits on the bike for the other kitchen."""
+    rests = {d.restaurant_id: d.restaurant for d in dishes}
+    prep = {rid: max(d.prep_minutes for d in dishes if d.restaurant_id == rid) for rid in rests}
+    eta, after = min(((max(prep[r] + a[r] for r in a), a) for a in routes(user, list(rests.values()))), key=lambda x: x[0])
+    stops = [{"id": r, "name": rests[r].name, "ready": prep[r], "pickup": eta - after[r]} for r in sorted(after, key=after.get, reverse=True)]
+    return eta, stops
 
 
 def extra_fee(n_restaurants: int) -> int:
     return max(0, n_restaurants - 1) * get_settings().extra_restaurant_fee
 
 
+def _together(old: list[dict], new: list[dict]) -> list[dict]:
+    """The people already on the order, plus new ones. What is said about someone later adds to what is known."""
+    out = {p["name"].lower(): dict(p) for p in old}
+    for p in new:
+        if not (q := out.get(p["name"].lower())):
+            out[p["name"].lower()] = p
+            continue
+        q["allergens"] = list(dict.fromkeys([*q["allergens"], *p["allergens"]]))
+        q["avoid_names"] = list(dict.fromkeys([*q["avoid_names"], *p["avoid_names"]]))
+        q["diet"] = max(q["diet"], p["diet"], key=_STRICTNESS.get)
+        q["max_price"] = p["max_price"] or q["max_price"]
+    return list(out.values())
+
+
 def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPersonIn], user_request: str,
-         max_total: int | None = None, max_eta: int | None = None, max_item_price: int | None = None) -> PlanResult:
+         max_total: int | None = None, max_eta: int | None = None, max_item_price: int | None = None,
+         keep: list[tuple[Dish, int, str | None, bool]] | None = None, order: OrderPlan | None = None) -> PlanResult:
+    """`keep`: (dish, quantity, person, picked by us) already in the cart and staying there. `order`: the group they belong to."""
     s = get_settings()
     folks, notes = _audit(user, people, user_request) if people else ([], [])
+    folks = _together(order.people, folks) if order else folks
     owner = {"name": "You", "you": True, "diet": user.diet, "allergens": [], "avoid_names": [], "max_price": None}
     if len(folks) == 1 and folks[0]["you"]:           # "me" alone isn't a group
         owner, folks = folks[0], []
         max_total = min((x for x in (max_total, owner["max_price"]) if x), default=None)
+    if keep and folks and not order:                  # until now the cart was the user's own
+        folks = folks if any(p["you"] for p in folks) else [owner, *folks]
+        keep = [(d, q, name or "You", ours) for d, q, name, ours in keep]
     lookup = {p["name"].lower(): p for p in folks or [owner]}
 
     def who(name: str | None) -> list[dict]:
@@ -208,7 +245,8 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
             raise DomainError("PERSON_NOT_FOUND", f"'{name}' isn't in people. Add them there with their diet and allergies.")
         return [lookup[key]]
 
-    todo = [(w, who(w.for_person)) for w in wants if 1 <= w.quantity <= s.max_item_quantity]
+    fixed = [(PlanWantIn(dish=d.name, quantity=q, for_person=name), who(name)) for d, q, name, _ in keep or []]
+    todo = fixed + [(w, who(w.for_person)) for w in wants if 1 <= w.quantity <= s.max_item_quantity]
     named = {p["name"] for w, ps in todo if w.for_person for p in ps}
     todo += [(PlanWantIn(dish="", for_person=p["name"]), [p]) for p in folks if p["name"] not in named and not any(not w.for_person for w, _ in todo)]
     if not todo and people:
@@ -224,7 +262,10 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     exact: dict[int, set[str]] = {}                    # want -> dishes with just that name: "masala dosa" isn't Mysore Masala Dosa
     sweet = bool(_SWEET_RE.search(user_request or ""))
     missing: list[str] = []
-    for n, (w, eaters) in enumerate(todo):
+    ours = {n for n, (w, _) in enumerate(todo) if not w.dish.strip()} | {n for n, k in enumerate(keep or []) if k[3]}      # nobody named these
+    for n, (d, *_) in enumerate(keep or []):
+        menu[n, d.restaurant_id] = [d]
+    for n, (w, eaters) in list(enumerate(todo))[len(fixed):]:
         tokens, reasons, seen = catalog.tokens(w.dish), {}, False
         budgets = [p["max_price"] for p in eaters if w.for_person and p["max_price"]]
         cap = min([b // w.quantity for b in budgets] + [x for x in (max_item_price,) if x], default=None)
@@ -254,18 +295,17 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
 
     by_id = {r.id: r for r in kitchens}
     reach = {ids: [n for n in doable if any((n, i) in menu for i in ids)] for k in (1, 2) for ids in itertools.combinations(by_id, k)}
-    most = max(reach.values(), key=len)
+    most = max(reach.values(), key=lambda ns: (sum(n < len(fixed) for n in ns), len(ns), [n in ns for n in doable]))      # what is in the cart stays, then as much as possible
     if len(most) < len(doable):        # dishes from three kinds of kitchens: plan what two restaurants can do, and say what is left out
         for n in doable:
             if n not in most:
                 missing.append(f"{todo[n][0].dish or 'something suitable'}{f' for {todo[n][0].for_person}' if todo[n][0].for_person and folks else ''} (would need a third restaurant)")
         doable = most
 
-    def option(ids: tuple[str, ...], prefer, vary: bool, by_name: bool) -> PlanOption | None:
-        """The best way these restaurants can do it, taking from each menu the dish that comes first under `prefer`."""
-        road = roads.get(ids) or roads.setdefault(ids, route(user, [by_id[i] for i in ids]))
-        choices = {n: sorted((d for i in ids for d in menu.get((n, i), []) if (not max_eta or d.prep_minutes + road <= max_eta)
-                              and not (by_name and exact.get(n) and d.id not in exact[n])), key=prefer) for n in doable}
+    def option(after: dict[str, int], prefer, vary: bool, by_name: bool) -> PlanOption | None:
+        """The best way these restaurants can do it on this route, taking from each menu the dish that comes first under `prefer`."""
+        choices = {n: sorted((d for i in after for d in menu.get((n, i), []) if (not max_eta or d.prep_minutes + after[i] <= max_eta)
+                              and not (by_name and exact.get(n) and d.id not in exact[n])), key=lambda d: prefer(d, after)) for n in doable}
         if not all(choices.values()):
             return None
         chosen, taken = {}, set()
@@ -277,11 +317,11 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
             chosen[n] = dish
         picks = [(todo[n][0], chosen[n]) for n in doable]
         used = list({d.restaurant_id: by_id[d.restaurant_id] for _, d in picks}.values())      # in the order the dishes were asked for
-        if len(used) < len(ids):
+        if len(used) < len(after):
             return None
         fee = extra_fee(len(used))
         total = sum(d.price * w.quantity for w, d in picks) + fee
-        eta = max(d.prep_minutes for _, d in picks) + road
+        eta = max(d.prep_minutes + after[d.restaurant_id] for _, d in picks)
         spent: dict[str, float] = {}
         for w, d in picks:
             for p in who(w.for_person):
@@ -294,20 +334,21 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
             return None
         return PlanOption(
             option=0, restaurants=[RestaurantRef(id=r.id, name=r.name) for r in used], items_total=total - fee, extra_fee=fee, total=total, eta_minutes=eta,
-            items=[PlanLine(dish_id=d.id, name=d.name, price=d.price, quantity=w.quantity, restaurant_name=by_id[d.restaurant_id].name,
-                            for_person=(who(w.for_person)[0]["name"] if w.for_person and folks else None)) for w, d in picks])
+            items=[PlanLine(dish_id=d.id, name=d.name, price=d.price, quantity=w.quantity, restaurant_name=by_id[d.restaurant_id].name, picked=n in ours,
+                            for_person=(who(w.for_person)[0]["name"] if w.for_person and folks else None)) for n, (w, d) in zip(doable, picks, strict=True)])
 
-    roads: dict[tuple[str, ...], int] = {}
-    rated, cheap, quick = (lambda d: (-d.rating, d.price)), (lambda d: (d.price, -d.rating)), (lambda d: (d.prep_minutes, d.price))
+    rated, cheap, quick = (lambda d, _: (-d.rating, d.price)), (lambda d, _: (d.price, -d.rating)), (lambda d, after: (d.prep_minutes + after[d.restaurant_id], d.price))
 
-    def every_way(groups: list[tuple[str, ...]]) -> list[PlanOption]:
+    def every_way(n_kitchens: int) -> list[PlanOption]:
+        roads = [after for ids in itertools.combinations(by_id, n_kitchens) for after in routes(user, [by_id[i] for i in ids])]
         for by_name in (True, False):
             for vary, ways in ((True, (rated, cheap, quick)), (False, (cheap,))):                # tight budget: the same dish twice beats nothing
-                if found := [o for ids in groups for prefer in ways if (o := option(ids, prefer, vary, by_name))]:
+                if found := [o for after in roads for prefer in ways if (o := option(after, prefer, vary, by_name))]:
+                    found.sort(key=lambda o: -o.eta_minutes)            # the same dishes over the quicker route win
                     return list({tuple(i.dish_id for i in o.items): o for o in found}.values())
         return []
-    singles = every_way([(i,) for i in by_id])
-    pairs = [] if singles else every_way(list(itertools.combinations(by_id, 2)))
+    singles = every_way(1)
+    pairs = [] if singles or s.max_restaurants_per_order < 2 else every_way(2)
     ratings = {d.id: d.rating for ds in menu.values() for d in ds}
 
     def rating(o: PlanOption) -> float:
@@ -321,7 +362,7 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
             best.option, best.label = len(options) + 1, label
             options.append(best)
     asked = "Cheapest" if _CHEAP_RE.search(user_request or "") else "Quickest" if _FAST_RE.search(user_request or "") else None
-    left_to_us = any(not todo[n][0].dish.strip() for n in doable)
+    left_to_us = not keep and any(not todo[n][0].dish.strip() for n in doable)
     first = asked or ("Best rated" if left_to_us else "Cheapest")
     if not asked and (soon := [o for o in found if o.eta_minutes <= SOON]):             # nobody wants the cheapest dinner in two hours, unless they say so
         slower = min(found, key=ways[first]).eta_minutes > SOON
@@ -340,7 +381,8 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     db.add(row)
     db.flush()
     return PlanResult(plan_id=row.id, options=options, not_found=missing, people=[_person_out(p) for p in folks],
-                      extra_fee_per_restaurant=s.extra_restaurant_fee, note=" ".join(notes))
+                      extra_fee_per_restaurant=s.extra_restaurant_fee, note=" ".join(notes),
+                      kept_from=list(dict.fromkeys(d.restaurant.name for d, *_ in keep or [])))
 
 
 def _person_out(p: dict) -> dict:

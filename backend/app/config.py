@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     llm_request_timeout_seconds: float = 25   # one HTTP call to the provider
     llm_hedge_seconds: float = 6              # no answer yet: start the next model alongside, first answer wins
     llm_call_budget_seconds: float = 60       # all retries/fallbacks for one model step
+    transcribe_timeout_seconds: float = 9     # one model's try at turning a voice message into text
+    voice_max_seconds: int = 45               # longest voice message
     llm_max_rounds: int = 3                   # passes over the model list per step
     llm_reasoning_effort: str = "low"         # "" to omit (needed for providers that reject it)
     llm_temperature: float = 0.2

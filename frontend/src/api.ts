@@ -44,6 +44,8 @@ export type Preview = {
   deliver_to: { line: string; city: string };
   required_acknowledgements: { code: string; message: string }[];
 } & OrderExtras;
+/** One of the two restaurants in an order, with its own progress. */
+export type Kitchen = { id: string; name: string; dishes: string[]; status: string; minutes_to_ready: number };
 export type TimelineStep = { status: string; at: string; reached: boolean };
 export type Order = {
   order_id: string;
@@ -55,6 +57,7 @@ export type Order = {
   minutes_remaining: number;
   can_cancel: boolean;
   timeline: TimelineStep[];
+  kitchens?: Kitchen[];
 } & OrderExtras;
 export type Profile = {
   name: string;

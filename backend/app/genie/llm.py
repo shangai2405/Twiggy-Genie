@@ -14,6 +14,7 @@ Free-tier models are often overloaded (429/503), so this module:
   that don't accept it.
 The per-model status is shown on /api/health so failures can be diagnosed without the API key."""
 import asyncio
+import base64
 import logging
 import random
 import re
@@ -175,6 +176,28 @@ class LLM:
         raise LLMUnavailable(
             "All AI models are busy right now (the free tier is overloaded). Please try again in a minute."
         ) from (errors[-1] if errors else None)
+
+    async def transcribe(self, wav: bytes, prompt: str) -> str:
+        """Speech to text. Tries the models one after another; a model that can't take audio is skipped, not banned."""
+        content = [{"type": "text", "text": prompt},
+                   {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}}]
+        failed: Exception | None = None
+        for model in ordered_models(self.models):
+            try:
+                resp = await self.client.chat.completions.create(model=model, messages=[{"role": "user", "content": content}],
+                                                                 temperature=0, timeout=self.s.transcribe_timeout_seconds)
+                _record(model, "ok")
+                return (resp.choices[0].message.content or "").strip()
+            except APIStatusError as e:
+                if e.status_code in (401, 403):
+                    raise
+                if e.status_code in RETRYABLE:
+                    _record(model, f"overloaded ({e.status_code})")
+                failed = e
+            except (APITimeoutError, APIConnectionError) as e:
+                failed = e
+            log.warning("transcription failed on %s: %s", model, " ".join(str(failed).split())[:200])
+        raise LLMUnavailable("Voice is busy right now. Please try again, or type your message.") from failed
 
     async def _attempt(self, model: str, messages: list[dict], tools: list[dict], usage: Usage, tool_choice: str) -> dict | Exception:
         """One try on one model. Returns the error instead of raising it when another model may do better."""

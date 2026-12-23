@@ -117,6 +117,7 @@ class PlanLine(BaseModel):
     quantity: int
     restaurant_name: str
     for_person: str | None = None
+    picked: bool = Field(False, description="Chosen for them: nobody asked for this dish by name")
 
 
 class PlanOption(BaseModel):
@@ -137,6 +138,7 @@ class PlanResult(BaseModel):
     people: list[PersonView] = Field(default_factory=list)
     extra_fee_per_restaurant: int = 0
     cart_filled: bool = Field(False, description="True if option 1 is now in the cart")
+    kept_from: list[str] = Field(default_factory=list, description="With keep_cart: the restaurants whose dishes stay in the order")
     note: str = ""
 
 
@@ -215,6 +217,22 @@ class TimelineStep(BaseModel):
     reached: bool
 
 
+class KitchenStep(BaseModel):
+    status: Literal["PLACED", "ACCEPTED", "PREPARING", "READY", "PICKED_UP", "DELIVERED"]
+    at: datetime
+    reached: bool
+
+
+class KitchenView(BaseModel):
+    """One restaurant's part of an order that uses two. The same rider picks up from both."""
+    id: str
+    name: str
+    dishes: list[str]
+    status: Literal["PLACED", "ACCEPTED", "PREPARING", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+    minutes_to_ready: int = Field(description="Until the food is packed; 0 once it is")
+    timeline: list[KitchenStep]
+
+
 class OrderOut(BaseModel):
     order_id: str
     status: OrderStatus
@@ -230,6 +248,7 @@ class OrderOut(BaseModel):
     estimated_delivery_at: datetime
     minutes_remaining: int
     timeline: list[TimelineStep]
+    kitchens: list[KitchenView] = Field(default_factory=list, description="With two restaurants: each one's own timeline, in the order of pickup")
     can_cancel: bool
     cancelled_at: datetime | None = None
     cancel_reason: str = ""

@@ -14,7 +14,7 @@ This repo has three pieces in one deployable service:
 |---|---|---|
 | **Twiggy Commerce API** | `/api/*` | Auth, profiles, restaurants and menus (search, filters, ETA), carts, orders, and an order lifecycle simulator. Seeded from the 120-restaurant / 3,000-dish dataset. |
 | **Twiggy MCP server** | `/mcp` | Remote Streamable HTTP with a bearer token per user. 15 typed tools, including the 8 required ones. |
-| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows who gets what, which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, voice input and output. Previews and confirmations are in the user's language too (English, Hinglish or Hindi). |
+| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows who gets what, which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, [voice](#voice) input and output. Previews and confirmations are in the user's language too (English, Hinglish or Hindi). |
 
 ```mermaid
 flowchart LR
@@ -130,7 +130,7 @@ python -m evals.check_mcp --base-url https://<host>
 | `search_restaurants` | Query or cuisine plus filters (veg, max price, rating, spice, ETA, extra allergens). Unsafe dishes are hidden; `excluded_dish_counts` explains empty results. |
 | `get_menu` | A menu with `safe_for_you` and ETA per dish. Unsafe dishes are hidden by default. |
 | `add_to_cart` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `view_cart` | Cart for one restaurant, or two with `second_restaurant=true`; every add is re-checked against the user's profile, or against `for_person` in a group order |
-| `plan_order` · `use_plan` | For several people, or dishes no single restaurant has: up to 3 ways to order it (cheapest, quickest, best rated), each checked for each person. `use_plan` puts one in the cart; the user still has to say yes to the preview |
+| `plan_order` · `use_plan` | For several people, or dishes no single restaurant has: up to 3 ways to order it (cheapest, quickest, best rated), each checked for each person. `keep_cart=true` adds to what is already in the cart. `use_plan` puts one option in the cart; the user still has to say yes to the preview |
 | `preview_order` | Re-validates everything, including the user's own words; optional `max_total` / `max_eta_minutes`; returns a `confirmation_id` (5 min, single use, tied to the exact cart) plus any `required_acknowledgements` |
 | `place_order` | Needs a valid `confirmation_id`. Above ₹2,000 (or over the default budget) it also needs `acknowledgements=["HIGH_VALUE", …]`; past a limit the user stated, `CONSTRAINT_OVERRIDE`. |
 | `track_order` · `cancel_order` | Live lifecycle PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED; cancelling is allowed only before PREPARING |
@@ -164,12 +164,21 @@ The LLM only says who wants what. The rest is code (`services/planner.py`):
 
 1. **The list is checked against the user's words.** If "Jain" or "peanuts" was said and nobody on the list has it, it applies to everyone. "₹250 each" becomes each person's limit even if the LLM leaves it out.
 2. **One restaurant if possible.** Only when no single one can do it are two combined, for ₹40 extra, with one rider doing both pickups. The fee is a line of its own in the options, cart, preview and order.
+   This also happens halfway through an order: "for Shyam hakka noodles", and the restaurant in the cart has none. Genie adds them from a second one by itself, says what that costs, and asks "Shall I order from both?". If the LLM would rather ask the user what to do, code does it instead.
 3. **Up to three options:** cheapest, quickest and best rated, and only the ones that really differ. The first one arrives within the hour if anything can.
 4. **The first option goes into the cart and is previewed.** "Option 2" switches, "yes" orders.
+
+After the order, each restaurant has its own timeline (accepted, cooking, packed, with the rider), because each cooks at its own pace.
 
 What can't be had is named ("I couldn't get: butter chicken") instead of being swapped silently.
 
 Any MCP client can do the same with `plan_order`, `use_plan` and `preview_order`. An agent that never plans still gets the normal rules: a second restaurant is refused unless it is asked for explicitly.
+
+## Voice
+
+Tap the microphone, speak, and the words appear in the message box, ready to correct or send. "Voice on" reads Genie's replies aloud.
+
+Chrome shows the words live through its own speech service. Many browsers offer the same API without a service behind it, so the voice is also recorded, and where no words arrive the recording goes to `POST /api/genie/transcribe`, which has the same models write it down (Hindi as Hinglish, with the menu's dish names as a hint). It isn't stored. A blocked or missing microphone gets a message that says what to do.
 
 ## The intent ledger
 
@@ -295,7 +304,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 173 tests, SQLite
+cd backend && pytest -q                                   # 189 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -308,6 +317,8 @@ The suite covers:
 - per-user isolation over real MCP HTTP, and bad tokens rejected with 401
 - the intent ledger: an agent that forgets a limit, passes a looser one, retries without the user's words, or tries to override an allergen
 - group orders and two-restaurant orders: who may eat what, limits per person, the extra fare, "cheapest" compared with every pair of kitchens in the city, and changing the cart afterwards
+- a second restaurant without being told, what stays in the cart, and a timeline per restaurant
+- voice: what is sent, the next model taking over, silence and failure told apart
 - the parser: accuracy floors per kind of limit, no false alarms on any dish or restaurant name, and thousands of random phrase combinations
 - Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, none when the request is clear, refused cancels, and a stream that always ends with a reply or an error
 
@@ -343,6 +354,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 | `SIM_SPEED` | 10 | Lifecycle speed-up; 1 = real time |
 | `CONFIRMATION_TTL_SECONDS` | 300 | How long a preview id stays valid |
 | `LLM_HEDGE_SECONDS` | 6 | No answer from a model after this long: start the next one alongside, first answer wins |
+| `VOICE_MAX_SECONDS` | 45 | Longest voice message |
 | `INTENT_TTL_SECONDS` | 1800 | How long the limits in a request stay in force if no order follows |
 | `EXTRA_RESTAURANT_FEE` | 40 | ₹ added when an order uses a second restaurant |
 | `MAX_RESTAURANTS_PER_ORDER` | 2 | Most restaurants in one order |
@@ -354,7 +366,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 
 - **Opening hours** are shown but not enforced by default. Graders may test at any time of day, and enforcing hours would make `add_to_cart D0001` fail at 1 AM IST. `is_open: false` is always enforced.
 - **The intent ledger needs the user's words.** An agent that never passes them isn't caught by it; every other guardrail still applies. For Genie, code sends them, so its LLM can't leave them out.
-- **At most two restaurants per order.** Total = dishes, plus ₹40 if there is a second restaurant. There are no other fees and no payments. An order with two has one status and one ETA: the slowest dish plus the rider's shortest route.
+- **At most two restaurants per order.** Total = dishes, plus ₹40 if there is a second restaurant. There are no other fees and no payments. The ETA of an order with two is that of the quicker order of pickups.
 - **Addresses** are free text with optional lat/lng; there's no geocoding. Without a pin, ETA is measured from the city centre.
 - **Data quirks:** spice levels in the data run 0–5 (the README says 1–5). "Spice House 7" from intent 6 doesn't exist (R007 is "Dosa Junction 7").
 - `/api/eval/token` is open by design for the graders. It's rate-unlimited, so disable it afterwards.

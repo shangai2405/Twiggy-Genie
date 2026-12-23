@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import Markdown from "./Markdown";
 import type { Plan } from "../api";
 import { Plate } from "../food";
-import { listen, speechSupported } from "../voice";
+import { listen, type VoicePhase, type VoiceProblem } from "../voice";
 
 export type TraceStep = { id: string; name: string; args: Record<string, unknown>; by: "llm" | "code"; ok?: boolean; summary?: string };
 export type ChatItem =
@@ -28,6 +28,28 @@ const suggestions = (diet: string, city: string): [string, string][] => [
   ["🥗", "A light lunch, nothing fried"],
   ["🥙", "Kuch chatpata street food mangwa do"],
 ];
+
+const HEARING: Record<VoicePhase, string> = {
+  asking: "Allow the microphone to talk to Genie", listening: "Listening, speak now", writing: "Writing down what you said…",
+};
+const MIC_HELP: Record<VoiceProblem, string> = {
+  blocked: "The microphone is blocked for this site. Click the icon left of the web address, allow the microphone, and try again. On a Mac, your browser also needs permission under System Settings, Privacy & Security, Microphone.",
+  "no-mic": "No microphone found. Connect one, or type your message.",
+  "in-use": "Another app is using the microphone. Close it there and try again.",
+  silence: "I didn't hear anything. Check that the right microphone is selected and try again.",
+  unsupported: "This browser can't use the microphone here. Please open the site in Chrome, Safari, Edge or Firefox.",
+  failed: "That didn't work. Please try again, or type your message.",
+};
+
+function MicIcon({ phase }: { phase: VoicePhase | null }) {
+  if (phase === "writing" || phase === "asking") return <span className="spinner" />;
+  return (
+    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      {phase ? <rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none" />
+        : <><rect x="9" y="2.5" width="6" height="11.5" rx="3" fill="currentColor" stroke="none" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.2M8.5 21.2h7" /></>}
+    </svg>
+  );
+}
 
 /** Steps the app takes itself, so the LLM can't skip or reword them. */
 const CODE_TAG: Record<string, string> = {
@@ -96,7 +118,9 @@ type Props = { items: ChatItem[]; busy: boolean; onSend: (text: string) => void;
 
 export default function Chat({ items, busy, onSend, firstName, diet, city, orderBar }: Props) {
   const [text, setText] = useState("");
-  const [listening, setListening] = useState(false);
+  const [voice, setVoice] = useState<VoicePhase | null>(null);
+  const [level, setLevel] = useState(0);
+  const [notice, setNotice] = useState("");
   const stopRef = useRef<null | (() => void)>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -109,17 +133,27 @@ export default function Chat({ items, busy, onSend, firstName, diet, city, order
     const v = t.trim();
     if (!v) inputRef.current?.focus();
     if (!v || busy) return;
+    stopRef.current?.();
+    setNotice("");
     onSend(v);
     setText("");
   }
 
   function mic() {
-    if (listening) {
-      stopRef.current?.();
-      return;
-    }
-    setListening(true);
-    stopRef.current = listen((t) => submit(t), () => setListening(false));
+    if (voice) return stopRef.current?.();                // a second tap: finished speaking
+    const typed = text.trim() ? text.trim() + " " : "";
+    setNotice("");
+    stopRef.current = listen({
+      onPhase: setVoice,
+      onLevel: setLevel,
+      onText: (words) => setText(typed + words),
+      onProblem: (problem, detail) => setNotice(detail || MIC_HELP[problem]),
+      onEnd: () => {
+        stopRef.current = null;
+        setVoice(null);
+        inputRef.current?.focus();                        // to correct a word, or press Enter
+      },
+    });
   }
 
   const lastAssistant = [...items].reverse().find((i) => i.kind === "assistant") as Extract<ChatItem, { kind: "assistant" }> | undefined;
@@ -159,11 +193,13 @@ export default function Chat({ items, busy, onSend, firstName, diet, city, order
         <div ref={endRef} />
       </div>
       {orderBar}
-      <form className="composer" onSubmit={(e) => { e.preventDefault(); submit(); }}>
-        <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} aria-label="Message to Genie" placeholder={listening ? "Listening…" : "Ask in Hindi or English"} disabled={busy} />
-        {speechSupported() && (
-          <button type="button" className={"icon " + (listening ? "rec" : "")} onClick={mic} title="Speak">🎙️</button>
-        )}
+      {notice && <p className="notice" role="alert">{notice}<button type="button" onClick={() => setNotice("")}>OK</button></p>}
+      <form className={voice ? "composer hearing" : "composer"} onSubmit={(e) => { e.preventDefault(); submit(); }}>
+        <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} aria-label="Message to Genie" placeholder={voice ? HEARING[voice] : "Ask in Hindi or English"} disabled={busy} readOnly={!!voice} />
+        <button type="button" className={"icon mic " + (voice ?? "")} onClick={mic} disabled={busy || voice === "writing"} style={{ ["--level" as string]: level }}
+          title={voice ? "Stop listening" : "Speak instead of typing"} aria-label={voice ? "Stop listening" : "Speak instead of typing"} aria-pressed={!!voice}>
+          <MicIcon phase={voice} />
+        </button>
         <button className="primary" disabled={busy}>Send</button>
       </form>
     </main>

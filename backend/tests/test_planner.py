@@ -95,7 +95,7 @@ def test_me_alone_is_not_a_group(make_user):
         assert not cart.fill(db, u, p.plan_id, 1).people
         me = [PlanPersonIn(name="me", allergens=["dairy"], max_price=500)]                        # limits the LLM heard still count
         assert all("dairy" not in db.get(Dish, i.dish_id).allergens for o in planner.plan(db, u, [want("dosa")], me, "x").options for i in o.items)
-        assert all(o.total <= 500 for o in planner.plan(db, u, wants, [PlanPersonIn(name="me", max_price=500)], "x").options)
+        assert all(o.total <= 500 for o in planner.plan(db, u, wants, [PlanPersonIn(name="me", max_price=500)], "at most 500 for me").options)
         assert planner.plan(db, u, [], [PlanPersonIn(name="me")], "something for me").options
 
 
@@ -218,7 +218,7 @@ def test_the_first_option_arrives_within_the_hour_unless_asked_otherwise(make_us
         def options(text):
             return [(o.label, o.eta_minutes) for o in planner.plan(db, u, [want("idli"), want("sprouts chaat")], [], text).options]
         labels = options("in one order")
-        assert labels[0][0] == "Cheapest within the hour" and labels[0][1] <= 60 and ("Cheapest", 106) in labels     # the slow one is still on offer
+        assert labels[0][0] == "Cheapest within the hour" and labels[0][1] <= 60 and dict(labels)["Cheapest"] > 60     # the slow one is still on offer
         assert options("the cheapest you can find")[0][0] == "Cheapest" and options("jaldi chahiye")[0][0] == "Quickest"
 
 
@@ -230,8 +230,10 @@ def test_what_people_can_pay_together_includes_the_extra_fare(make_user):
         assert best.extra_fee == 40
         def people(spare):
             return [PlanPersonIn(name=i.for_person, max_price=i.price + spare) for i in best.items]
-        assert not planner.plan(db, u, wants, people(0), "x").options           # each dish fits, but nobody can pay the ₹40
-        assert best.total in [o.total for o in planner.plan(db, u, wants, people(20), "x").options]
+        def words(spare):
+            return ", ".join(f"{p.max_price} for {p.name}" for p in people(spare))
+        assert not planner.plan(db, u, wants, people(0), words(0)).options           # each dish fits, but nobody can pay the ₹40
+        assert best.total in [o.total for o in planner.plan(db, u, wants, people(20), words(20)).options]
 
 
 def test_three_kitchens_become_two_and_the_rest_is_named(make_user):

@@ -218,7 +218,7 @@ def cancel_order(order_id: str, body: CancelIn, user: User = Depends(current_use
 
 @router.get("/orders/{order_id}/events", tags=["orders"])
 async def order_events(order_id: str, user: User = Depends(current_user), db: Session = DbSession):
-    """Server-Sent Events: pushes the order every time its status changes (G3)."""
+    """Server-Sent Events: pushes the order every time its status changes, or that of one of its two kitchens, and as the minutes count down (G3)."""
     user_id = user.id
     db.commit()  # don't hold a transaction open for the life of the stream
     with session_scope() as db:  # fail fast with 404 before opening the stream
@@ -229,8 +229,8 @@ async def order_events(order_id: str, user: User = Depends(current_user), db: Se
         for _ in range(60 * 30):  # hard stop after ~1 hour
             with session_scope() as db:
                 o = orders.track(db, db.get(User, user_id), order_id)
-            if o.status != last:
-                last = o.status
+            if (now := (o.status, o.minutes_remaining, *(k.status for k in o.kitchens))) != last:
+                last = now
                 yield f"event: order\ndata: {o.model_dump_json()}\n\n"
             else:
                 yield ": keep-alive\n\n"

@@ -18,6 +18,19 @@ const STATUS_TEXT: Record<string, string> = {
   DELIVERED: "🎉 Delivered. Enjoy your meal!",
   CANCELLED: "❌ Order cancelled",
 };
+const BOTH_TEXT: Record<string, string> = {
+  ACCEPTED: "✅ Both restaurants accepted your order",
+  PREPARING: "👩‍🍳 Both kitchens are cooking",
+  OUT_FOR_DELIVERY: "🛵 Your rider has everything and is on the way",
+};
+/** What to tell the user when an order moves on. With two restaurants, each one has its own news. */
+function news(before: Order, now: Order): string | undefined {
+  if (now.status !== before.status) return (now.kitchens?.length ? BOTH_TEXT[now.status] : undefined) ?? STATUS_TEXT[now.status];
+  const moved = now.kitchens?.find((k, i) => k.status !== before.kitchens?.[i]?.status);
+  const other = now.kitchens?.find((k) => k.id !== moved?.id);
+  if (moved?.status === "READY") return `📦 ${moved.name} has packed your food`;
+  if (moved?.status === "PICKED_UP") return `🛵 Picked up from ${moved.name}, next stop ${other?.name}`;
+}
 // e.g. the server restarted for a deploy while Genie was answering
 const CUT_OFF = "The connection dropped before Genie finished, so please send that again. If you were confirming an order, check first whether it shows as placed.";
 
@@ -67,13 +80,12 @@ export default function App() {
   useEffect(() => {
     if (!order || FINAL.includes(order.status)) return;
     const ctrl = new AbortController();
-    let last = order.status;
+    let last = order;
     streamSSE(`/api/orders/${order.order_id}/events`, { method: "GET" }, (o: Order) => {
       setOrder(o);
-      if (o.status !== last) {
-        last = o.status;
-        if (STATUS_TEXT[o.status]) push({ kind: "status", text: STATUS_TEXT[o.status] });
-      }
+      const text = news(last, o);
+      last = o;
+      if (text) push({ kind: "status", text });
     }, ctrl.signal).catch(() => {});
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -20,7 +20,7 @@ backend/app
 │   ├── ledger.py      keeps those limits in force and checks the cart against them
 │   └── users.py       signup/login/profile, usual orders (preference memory)
 ├── mcp_server.py      15 MCP tools = thin typed wrappers over services
-├── api/               REST routes (same services) + Genie chat endpoint
+├── api/               REST routes (same services) + Genie chat endpoint + speech to text
 └── genie/
     ├── agent.py       the turn loop + code-level gates
     ├── policy.py      deterministic yes / no / cancel / "option 2" classification, and ask-versus-act
@@ -126,8 +126,8 @@ Layers 3 and 4 are the ones that matter. Layers 1–2 make attacks less likely; 
 
 ## 8. ETA and lifecycle
 
-- `travel = ceil(4 min handoff + haversine_km ÷ 20 km/h × 60)`. Dish ETA = `prep_minutes + travel`. A cart's ETA uses its slowest dish. With two restaurants, travel is one rider's shortest route through both kitchens. Restaurant ETA in search = its fastest *matching* dish. All constants are in `config.py`.
-- The simulator needs no background worker: the status is a **pure function** of `placed_at`, prep, travel and `now × SIM_SPEED`. The order is PLACED at t=0, ACCEPTED at 1 min, PREPARING at 2 min, OUT_FOR_DELIVERY at `prep`, and DELIVERED at `prep + travel`, which equals the ETA. It's deterministic and easy to test with a fake clock (see `test_simulator_and_cancel`), and it works on serverless hosts. The SSE endpoint `/api/orders/{id}/events` pushes each change to the UI, which also posts it into the chat (G3).
+- `travel = ceil(4 min handoff + haversine_km ÷ 20 km/h × 60)`. Dish ETA = `prep_minutes + travel`. A cart's ETA uses its slowest dish. With two restaurants there are two orders of pickups. In each, a dish arrives `prep + minutes from its kitchen to the door (via the other kitchen, if that comes later)`; the largest is the ETA, and the quicker order is used. The rider comes just in time, so nothing waits on the bike for the other kitchen. Restaurant ETA in search = its fastest *matching* dish. All constants are in `config.py`.
+- The simulator needs no background worker: the status is a **pure function** of `placed_at`, prep, travel and `now × SIM_SPEED`. The order is PLACED at t=0, ACCEPTED at 1 min, PREPARING at 2 min, OUT_FOR_DELIVERY at `prep`, and DELIVERED at `prep + travel`, which equals the ETA. It's deterministic and easy to test with a fake clock (see `test_simulator_and_cancel`), and it works on serverless hosts. With two restaurants each kitchen gets the same kind of timeline (`kitchens` in the order): accepted, preparing, ready at its own prep time, picked up, delivered. The order counts as on its way once both are picked up. The SSE endpoint `/api/orders/{id}/events` pushes each change to the UI, which also posts it into the chat (G3).
 - Cancellation is allowed in PLACED or ACCEPTED, and refused once the kitchen is PREPARING.
 
 ## 9. Genie turn (sequence)
@@ -143,6 +143,8 @@ user msg ─► pending preview?──yes + "affirm" ─► ack needed & not ask
                               ├ cart-mutating tool ─► invalidate pending preview, push cart to UI
                               ├ cancel_order without "cancel" in this message ─► refused
                               ├ out of steps ─► cart filled: preview it (code); otherwise one last call without tools
+                              ├ a question, or "they don't have it", although the user named a dish that can be had
+                              │    ─► plan_order with keep_cart, use_plan, preview_order (code) ─► "added from B for ₹40 extra. Order from both?" (stop)
                               ├ ask_user ─► refused if the request says enough; otherwise one question max ─► stop
                               ├ preview_order refused with CONSTRAINT_MISMATCH
                               │    ├ limit from this message ─► back to the LLM, pick something that fits
@@ -178,11 +180,15 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
 
   The judge now fails both, which makes that run 23/25.
 - **A yes that wasn't one.** Trying the live version in Hinglish showed the most serious bug of all: "haan lekin do kar do" (yes, but make it two) placed the order as it was. The code looked for words like "but", and only in English. "Yes, option 2", "ok 2 of them" and "yes, tomorrow" got through as well. A list of exceptions can never be complete, so it was turned around: **Fix:** a yes only counts if every word of the message is a known yes-word or small talk. `tests/test_yes.py` has over 100 replies, and checks that none of the 364 labelled requests confirms an order, with or without a "yes" in front.
+- **It asked instead of solving it.** With a cart from Dosa Junction 97, "for Shyam hakka noodles" got "they don't have Hakka Noodles, would you like something else?", although two restaurants in one order is a feature. The same request had worked in a test an hour earlier: whether the LLM thought of it was luck. **Fix:** if the user names a dish that can be had and the LLM's turn ends with a question or a refusal, code plans it with what is in the cart, and the preview asks. The LLM also can't lose the rest of a group any more by listing only what is new.
+- **It put words in the user's mouth.** In the same chat Genie spoke of "the limit you gave (max ₹400 for you)". That was the profile's default budget, passed on by the LLM as the person's limit. **Fix:** an amount only counts as someone's limit if it is in the user's words.
 - **It claimed work it hadn't done.** In the run after that, Genie answered intent 19 with "I've gone ahead with... Here is your order preview:" and an empty cart, and intent 20 in Hindi script although the user wrote English. The old judge passed both. **Fix:** code checks a closing reply against what happened in the turn and sends it back once with the reason; the judge now fails both.
 - **One hung model cost 25 seconds per step.** That evening the main Gemini model accepted requests and never answered, so single replies took up to 106 s. Failover only reacted to errors. **Fix:** after 6 s without an answer the next model starts alongside, and the first answer wins.
 - **The parser invented limits.** It scored 100% precision on the first held-out set, but on phrases written to break it that fell to 58%: "budget 300-400" became 300, "a veg manchurian" became "the user is vegetarian". 20,000 random combinations then found "Kadai Paneer, gluten free" read as "no paneer". **Fix:** each one, plus a second held-out set to measure honestly afterwards.
 
 **Infrastructure and UI:**
+
+- **The microphone did nothing.** `webkitSpeechRecognition` exists in many browsers that have no speech service behind it. It then fails with an error event, and the code swallowed that. **Fix:** the voice is recorded as well and written down on the server when the browser stays silent, and every failure has a message. Tested in Chrome with spoken audio as the microphone and its speech service unreachable.
 
 - **A token could arrive before it existed.** CI failed now and then with "unauthorized" on the first call after `/api/eval/token`. FastAPI runs a dependency's code after `yield` once the response has been sent, and that is where the commit was, so a fast client could be ahead of the database. **Fix:** `Depends(get_db, scope="function")` commits first; a test with a slowed-down commit guards it.
 
@@ -207,7 +213,9 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
 
 **In force for a group.** Diet, allergens, named ingredients and price per dish belong to people, so the ledger checks them for each person. Total and delivery time still belong to the order. The extra fare counts towards the total, and has to fit into what everybody can pay together.
 
-**Why it is an extra tool and not a change to the cart.** Existing agents rely on "one restaurant per cart" and its error. `add_to_cart` still refuses a second restaurant, and says how to ask for one (`second_restaurant=true`). A client that knows nothing about groups sees no difference.
+**Adding to an order.** `plan_order(keep_cart=true)` keeps the dishes in the cart fixed and plans only what is new: at the same restaurant if it has it, otherwise at one more. A dish Genie had picked for someone makes way for what they ask for; a dish they named stays. If a third restaurant would be needed, the new wish is left out and named, never something already in the cart.
+
+**Why it is an extra tool and not a change to the cart.** Existing agents rely on "one restaurant per cart" and its error. `add_to_cart` still refuses a second restaurant, and says how to add one (`second_restaurant=true`). A client that knows nothing about groups sees no difference.
 
 ## 13. What I'd do next
 

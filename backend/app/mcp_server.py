@@ -153,7 +153,7 @@ async def declare_intent(
     def work(db: Session, u: User) -> IntentResult:
         items = cart_svc.items_for(db, u)
         eta = cart_svc.order_eta(u, items)[2] if items else 0
-        total = sum(i.dish.price * i.quantity for i in items)
+        total = cart_svc.money(items)[0]
         return ledger.declare(db, u, items, total, eta, user_request, max_total, max_eta_minutes, avoid_allergens, continues_previous)
 
     return await _as_user(work)
@@ -199,8 +199,8 @@ async def get_menu(
 async def add_to_cart(
     dish_id: Annotated[str, Field(description="Dish id such as D0001")],
     quantity: Annotated[int, Field(ge=1, le=20, description="How many to add (adds to any existing quantity)")] = 1,
-    replace_cart: Annotated[bool, Field(description="Empty a cart from another restaurant first. Only after the user agrees.")] = False,
-    second_restaurant: Annotated[bool, Field(description="Keep the cart and add a second restaurant to the same delivery for an extra fare. Only if the user wants both.")] = False,
+    replace_cart: Annotated[bool, Field(description="Empty the cart first: the user wants this instead of what is in it")] = False,
+    second_restaurant: Annotated[bool, Field(description="Keep the cart and add a second restaurant to the same delivery for an extra fare: the user wants this as well, and the cart's restaurant doesn't have it")] = False,
     for_person: Annotated[str | None, Field(description="In a group order: who this dish is for, as named in plan_order")] = None,
 ) -> CartView:
     """Add a dish to the user's cart. Refused with ALLERGEN_CONFLICT / DIET_CONFLICT if unsafe for the user (or for the
@@ -213,17 +213,21 @@ async def add_to_cart(
 async def plan_order(
     wants: Annotated[list[PlanWantIn], Field(description="What is wanted. One entry per dish; add for_person in a group order")] = [],  # noqa: B006
     people: Annotated[list[PlanPersonIn], Field(description="Group orders: everyone who eats, each with their own diet, allergies and budget. Empty for one person")] = [],  # noqa: B006
+    keep_cart: Annotated[bool, Field(description="Keep what is in the cart (and its people) and add these wants, e.g. a dish its restaurant doesn't have")] = False,
+    instead_of: Annotated[list[str], Field(description="With keep_cart: dish ids in the cart that these wants replace")] = [],  # noqa: B006
     user_request: UserRequest = None,
 ) -> PlanResult:
-    """Plan an order for several people, or for dishes that may need two restaurants. Finds restaurants that have
-    everything (checked for each person), cheapest first; if none does, pairs of restaurants with an extra fare.
+    """Plan an order for several people, for dishes that may need two restaurants, or for a dish the cart's restaurant doesn't have (keep_cart).
+    Finds restaurants that have everything (checked for each person); if none does, pairs of restaurants with an extra fare.
     Changes nothing in the cart: call use_plan with the option the user should get."""
     await _hear(user_request)
 
     def run(db, u):
         words = ledger.constraints_of(ledger.active(db, u))
+        group = planner.group(db, u) if keep_cart else None
         return planner.plan(db, u, wants, people, user_request or "", ledger.lowest(words, "max_total"), ledger.lowest(words, "max_eta"),
-                            None if people else ledger.lowest(words, "max_item_price"))
+                            None if people or group else ledger.lowest(words, "max_item_price"),
+                            keep=cart_svc.kept(db, u, wants, instead_of) if keep_cart else None, order=group)
     return await _as_user(run)
 
 

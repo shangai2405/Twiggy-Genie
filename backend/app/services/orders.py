@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.models import CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
-from app.schemas import AckRequirement, Address, CartLine, OrderList, OrderOut, PersonView, PreviewResult, RestaurantRef, TimelineStep
+from app.schemas import AckRequirement, Address, CartLine, KitchenStep, KitchenView, OrderList, OrderOut, PersonView, PreviewResult, RestaurantRef, TimelineStep
 from app.services import cart as cart_svc
 from app.services import ledger, planner, rules
 from app.services.errors import DomainError, not_found
@@ -111,6 +111,7 @@ def preview(
         required_acks=[a.code for a in acks],
         constraints={"max_total": max_total, "max_eta_minutes": max_eta_minutes, "avoid_allergens": extra,
                      "prep_minutes": prep, "travel_minutes": travel, "extra_fee": fee, "people": [p.model_dump() for p in people],
+                     "stops": planner.trip(user, [i.dish for i in items])[1],
                      # what the user asked for and what was checked, kept with the order they approved
                      "ledger_id": entry.id if entry else None,
                      "checked": [c.model_dump(include={"kind", "value", "quote", "source", "status"}) for c in checks],
@@ -253,6 +254,19 @@ def status_at(order: Order, now: datetime) -> str:
     return current
 
 
+def kitchen_views(order: Order, stops: list[dict], dishes: dict[str, list[str]], elapsed: float, cancelled: bool) -> list[KitchenView]:
+    """Each restaurant cooks at its own pace, so with two of them each gets its own timeline. Pure functions of time, like the order's."""
+    speed, placed, out = get_settings().sim_speed, as_utc(order.placed_at), []
+    for stop in stops:
+        steps = [("PLACED", 0), ("ACCEPTED", 1), ("PREPARING", 2), ("READY", stop["ready"]), ("PICKED_UP", stop["pickup"]), ("DELIVERED", order.eta_minutes)]
+        reached = [name for name, at in steps if elapsed >= at]
+        out.append(KitchenView(
+            id=stop["id"], name=stop["name"], dishes=dishes.get(stop["id"], []), status="CANCELLED" if cancelled else reached[-1],
+            minutes_to_ready=0 if cancelled else max(0, round(stop["ready"] - elapsed)),
+            timeline=[KitchenStep(status=name, at=placed + timedelta(minutes=at / speed), reached=name in reached and not cancelled) for name, at in steps]))
+    return out
+
+
 def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOut:
     now = now or utcnow()
     speed = get_settings().sim_speed
@@ -277,6 +291,10 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
                  for_people=[p.name for p in people if any(d.split(" × ")[-1] == i.name for d in p.dishes)])
         for i in order.items
     ]
+    stops = ((conf.constraints or {}).get("stops") if conf else None) or [
+        {"id": r.id, "name": r.name, "ready": max(dishes[i.dish_id].prep_minutes for i in order.items if dishes[i.dish_id].restaurant_id == r.id),
+         "pickup": order.prep_minutes} for r in rests]
+    named = {r.id: [f"{i.quantity} × {i.name}" if i.quantity > 1 else i.name for i in order.items if dishes[i.dish_id].restaurant_id == r.id] for r in rests}
     return OrderOut(
         order_id=order.id,
         status=status,
@@ -292,6 +310,7 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
         estimated_delivery_at=placed + timedelta(minutes=order.eta_minutes / speed),
         minutes_remaining=0 if status in ("DELIVERED", "CANCELLED") else max(0, round(order.eta_minutes - elapsed)),
         timeline=steps,
+        kitchens=kitchen_views(order, stops, named, elapsed, status == "CANCELLED") if len(rests) > 1 else [],
         can_cancel=status in CANCELLABLE,
         cancelled_at=as_utc(order.cancelled_at),
         cancel_reason=order.cancel_reason,

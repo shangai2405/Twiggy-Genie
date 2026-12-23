@@ -37,6 +37,7 @@ log = logging.getLogger("twiggy.genie")
 
 CART_MUTATING = {"add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart"}
 MAX_TOOL_TEXT = 6000
+PLAN_KEYS = ("plan_id", "options", "not_found", "people", "note", "kept_from")
 ACT_NOW = ("the request says enough and you found dishes that fit. Pick the best one that matches what they asked for, add it and "
            "call preview_order. The preview already lets the user say yes or change it.")
 
@@ -127,6 +128,53 @@ _OTHER_FOODS = ("pizza burger pasta sushi momo sandwich shawarma taco fries soup
                 "chips popcorn pav vadapav poha maggi ramen waffle pancake croissant steak kebab").split()
 
 
+# Not an order for more food: a question about it, or taking something out. The LLM's answer stands.
+_NOT_ADDING_RE = re.compile(r"\?|\b(?:remove|delete|drop|cancel|without|no|not|don'?t|less|fewer|hata\w*|nikal\w*|mat|nahi+n?|do you have|is there|what|which|how|why)\b", re.I)
+_PARTS_RE = re.compile(r"[,;.&+\n]|\b(?:and|aur|plus|also|along with)\b", re.I)
+_INSTEAD_RE = re.compile(r"\b(?:instead|replace|swap|change|rather|actually|switch|forget|badal\w*|jagah|new order)\b", re.I)
+_SIZE_RE = re.compile(r"\s*\(.*?\)$")
+_MINE = {"me", "my", "mine", "myself", "mere", "mera", "meri", "mujhe", "i"}
+
+
+def named_wants(text: str, people: list[str]) -> list[dict]:
+    """The foods a message names, and for whom: "hakka noodles for Shyam and biryani for Raj". Only words from the menus count."""
+    if _NOT_ADDING_RE.search(text):
+        return []
+    wants, whose = [], None
+    first = {p.split()[0].lower(): p for p in people if p != "You"}
+    for part in _PARTS_RE.split(text):
+        read = intent.parse(part)
+        words = read.food_words
+        said = set(re.findall(r"\w+", part.lower()))
+        whose = next((first[w] for w in first if w in said), None) or ("me" if people and said & _MINE else None) or whose
+        food = [w for w in words if w not in first and re.search(rf"\b{re.escape(w[:-1] if w.endswith('s') and len(w) > 4 else w)}s?\b", _menu_words())]
+        if food:
+            count = min([c.value for c in read.get("quantity")] or [1])
+            wants.append({"dish": " ".join(food), "quantity": count, **({"for_person": whose} if whose else {})})
+    return wants
+
+
+def _has(cart: list[dict], dish: str) -> bool:
+    """Is a dish of that name in the cart already? cart: [{"name", "people"}]"""
+    return any(all(w in line["name"].lower() for w in dish.lower().split()) for line in cart)
+
+
+def whole_order(args: dict, text: str, cart: list[dict], people: list[str]) -> dict:
+    """plan_order replaces the cart. If the LLM lists only what is new, keep the rest instead of losing it without a word."""
+    if args.get("keep_cart") or not cart or _INSTEAD_RE.search(text) or _NOT_ADDING_RE.search(text):
+        return args
+    wants = args.get("wants") or []
+    given = {str(x).strip().lower() for x in [*(p.get("name") for p in args.get("people") or []), *(w.get("for_person") for w in wants)] if x}
+    given |= {"you"} if given & _MINE else set()
+    if people:
+        forgotten = {p.lower() for p in people} - given
+    else:
+        forgotten = {line["name"] for line in cart if not any(w.get("dish") and _has([line], w["dish"]) for w in wants)}
+    if not forgotten or not wants:
+        return args
+    return {**args, "keep_cart": True, "wants": [w for w in wants if not (w.get("dish") and _has(cart, w["dish"]))] or wants}
+
+
 @lru_cache(maxsize=1)
 def _menu_words() -> str:
     with session_scope() as db:
@@ -140,7 +188,13 @@ def _plan_lead(plan: dict, option: dict, lang: str = "en") -> str:
     """What the user has to know about this option before saying yes."""
     out = []
     if option["extra_fee"]:
-        out.append(say(lang, "two", a=option["restaurants"][0]["name"], b=option["restaurants"][1]["name"], fee=option["extra_fee"]))
+        a, b = (r["name"] for r in option["restaurants"])
+        added = [i for i in option["items"] if i["restaurant_name"] not in plan.get("kept_from", [])]
+        if len(plan.get("kept_from", [])) == 1 and added:         # their restaurant didn't have what they asked for next
+            a, b = plan["kept_from"][0], added[0]["restaurant_name"]
+            out.append(say(lang, "second", a=a, b=b, fee=option["extra_fee"], what=say(lang, "and").join(_SIZE_RE.sub("", i["name"]) for i in added)))
+        else:
+            out.append(say(lang, "two", a=a, b=b, fee=option["extra_fee"]))
     if plan["not_found"]:
         out.append(say(lang, "missing", what="; ".join(plan["not_found"])))
     return " ".join(out)
@@ -160,9 +214,12 @@ def _preview_text(p: dict, lang: str = "en") -> str:
     lines = [f"• {i['quantity']} × {i['name']}{f' ({for_whom(lang, i["for_people"])})' if i.get('for_people') else ''} — ₹{i['line_total']}" for i in p["items"]]
     if p.get("extra_fee"):
         lines.append(f"• {say(lang, 'fee')} — ₹{p['extra_fee']}")
-    warnings = ["⚠️ " + (say(lang, "said", q=c["quote"], why=c["detail"]) if c["quote"] else say(lang, "limit", q=c["label"], why=c["detail"])) for c in _exceeded(p)]
+    alone = [q["name"] for q in p.get("people", []) if not q["dishes"]] if all(i.get("for_people") for i in p["items"]) else []
+    warnings = ["⚠️ " + say(lang, "nothing_for", names=", ".join(say(lang, "you") if n == "You" else n for n in alone))] if alone else []
+    warnings += ["⚠️ " + (say(lang, "said", q=c["quote"], why=c["detail"]) if c["quote"] else say(lang, "limit", q=c["label"], why=c["detail"])) for c in _exceeded(p)]
     return "\n".join([say(lang, "order", r=p["restaurant_name"]), *lines,
-                      say(lang, "total", t=p["total"], eta=p["eta_minutes"], to=p["deliver_to"]["line"]), *warnings, say(lang, "reply")])
+                      say(lang, "total", t=p["total"], eta=p["eta_minutes"], to=p["deliver_to"]["line"]), *warnings,
+                      say(lang, "reply_two" if p.get("extra_fee") else "reply")])
 
 
 def _ack_question(pending: dict, budget: int, threshold: int, lang: str = "en") -> str:
@@ -295,7 +352,7 @@ class Genie:
                 state["pending"] = None
                 state["clarify_used"] = False
                 if ok:
-                    state["limits"] = state["plan"] = state["request_texts"] = None
+                    state["limits"] = state["plan"] = state["request_texts"] = state["cart"] = state["people"] = state["two"] = None
                     state["last_order_id"] = data["order_id"]
                     msg = say(lang, "placed", id=data["order_id"], r=data["restaurant_name"], t=data["total"], eta=data["eta_minutes"])
                     new_msgs.append({"role": "assistant", "content": msg, "ui": {"order": data}})
@@ -371,6 +428,9 @@ class Genie:
                 missing = [] if parsed.is_followup or state.get("plan") or _EXPLAINS_RE.search(lead) else _missing_food(parsed.food_words, data)
                 if missing:
                     lead = f"{say(lang, 'instead', what=' '.join(missing))} {lead}"
+                if data.get("extra_fee") and not state.get("two") and "₹" not in lead:       # the LLM added a second restaurant: say so
+                    lead = f"{say(lang, 'two', a=data['restaurants'][0]['name'], b=data['restaurants'][1]['name'], fee=data['extra_fee'])} {lead}"
+                state["two"] = bool(data.get("extra_fee"))
                 return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data, lang), \
                     {"preview": data, "quick_replies": [say(lang, "yes"), say(lang, "change")]}
 
@@ -389,6 +449,7 @@ class Genie:
                         return
                     if step == "use_plan":
                         cart_changed = True
+                        remember(data)
                         yield {"type": "cart", "cart": data}
                 plan["chosen"] = option
                 yield {"type": "plan", "plan": plan}
@@ -396,6 +457,32 @@ class Genie:
                 text_out, ui_out = show_preview(data, _plan_lead(plan, plan["options"][option - 1], lang))
                 others = [f"Option {o['option']}" for o in plan["options"] if o["option"] != option]
                 out["text"], out["ui"] = text_out, {**ui_out, "quick_replies": [say(lang, "yes"), *others, say(lang, "change")][:4]}
+
+            def remember(cart: dict) -> None:
+                state["cart"] = [{"name": i["name"], "people": i.get("for_people", [])} for i in cart.get("items", [])]
+                state["people"] = [p["name"] for p in cart.get("people", [])]
+
+            async def add_by_code(out: dict, reply: str):
+                """They named a dish, and the LLM would rather ask than add it (typically because the cart's restaurant doesn't have it).
+                Plan it by code: from the same restaurant if it can, from a second one if it can't. The preview asks them."""
+                nonlocal tool_calls
+                cart, people = state.get("cart") or [], state.get("people") or []
+                wants = [w for w in named_wants(text, people) if not _has(cart, w["dish"])]
+                if cart_changed or not wants or not (cart or len(wants) > 1) or not ("?" in reply or _EXPLAINS_RE.search(reply)):
+                    return
+                args = {"wants": wants, **({"keep_cart": True} if cart and not _INSTEAD_RE.search(text) else {})}
+                call_id = _new_id("t_")
+                yield {"type": "tool_call", "id": call_id, "name": "plan_order", "args": args, "by": "code"}
+                ok, data = await mcp.call("plan_order", {**args, "user_request": " . ".join(state["request_texts"])[-1000:]})
+                tool_calls += 1
+                yield {"type": "tool_result", "id": call_id, "name": "plan_order", "ok": ok, "summary": _summarize("plan_order", ok, data), "data": data if ok else None}
+                if not ok or not data["options"] or data["not_found"]:       # nothing better to offer than what the LLM said
+                    return
+                before, state["plan"] = state.get("plan"), {k: data[k] for k in PLAN_KEYS}
+                async for event in take_option(1, out):
+                    yield event
+                if not out.get("text"):
+                    state["plan"] = before
 
             asked_option = policy.option_asked(text, state["plan"]["options"]) if state.get("plan") else None
             if asked_option:
@@ -430,6 +517,13 @@ class Genie:
                 calls = msg.get("tool_calls") or []
                 if not calls:
                     final_text = msg.get("content") or ""
+                    done_by_code: dict = {}
+                    async for event in add_by_code(done_by_code, final_text):
+                        yield event
+                    if done_by_code.get("text"):
+                        new_msgs.pop()                  # the question nobody has to answer
+                        final_text, ui, stop = done_by_code["text"], done_by_code["ui"], True
+                        break
                     if "?" in final_text and not nudged and not cart_changed and policy.should_act(text, parsed, hits):
                         # "Shall I add it to your cart?" is a needless round trip: the preview is that question.
                         nudged, final_text = True, None
@@ -461,7 +555,13 @@ class Genie:
                                 args.pop(arg, None)
                     yield {"type": "tool_call", "id": tc["id"], "name": name, "args": args, "by": "llm"}
                     if name == "ask_user":
-                        if not cart_changed and policy.should_act(text, parsed, hits):
+                        done_by_code = {}
+                        async for event in add_by_code(done_by_code, "?"):
+                            yield event
+                        if done_by_code.get("text"):
+                            ok, data = False, "REFUSED: no question needed. The app added it and shows the preview."
+                            final_text, ui, stop = done_by_code["text"], done_by_code["ui"], True
+                        elif not cart_changed and policy.should_act(text, parsed, hits):
                             ok, data = False, f"REFUSED: no question needed, {ACT_NOW}"
                         elif state.get("clarify_used"):
                             ok, data = False, "REFUSED: you already asked one clarifying question for this request. Act on the most reasonable interpretation and say what you assumed."
@@ -481,6 +581,8 @@ class Genie:
                         ok, data = False, "REFUSED: the user did not ask to cancel an order in this message."
                     else:
                         if name == "plan_order":     # the people are the LLM's reading; the words they're checked against are the user's
+                            if not fresh:
+                                args = whole_order(args, text, state.get("cart") or [], state.get("people") or [])
                             args = {**args, "user_request": " . ".join(state["request_texts"])[-1000:]}
                         ok, data = await mcp.call(name, args)
                         tool_calls += 1
@@ -492,7 +594,7 @@ class Genie:
                     if ok and name == "search_restaurants":
                         hits += _hits(data)
                     if ok and name == "plan_order" and data["options"]:
-                        state["plan"], out = {k: data[k] for k in ("plan_id", "options", "not_found", "people", "note")}, {}
+                        state["plan"], out = {k: data[k] for k in PLAN_KEYS}, {}
                         async for event in take_option(1, out):
                             yield event
                         if out.get("text"):
@@ -501,6 +603,7 @@ class Genie:
                             state["plan"] = None
                             messages.append({"role": "user", "content": f"(From the app, not the user) The plan couldn't be used: {out['error']}"})
                     if ok and (name in CART_MUTATING or name == "view_cart"):
+                        remember(data)
                         if name in CART_MUTATING:
                             state["pending"] = None  # any cart change invalidates the old preview
                             cart_changed = True

@@ -7,18 +7,22 @@ mid-order doesn't leave an order that is missing from the chat history."""
 import asyncio
 import json
 import logging
+import re
+from functools import lru_cache
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
-from app.db import DbSession
+from app.config import get_settings
+from app.db import DbSession, session_scope
 from app.genie.agent import Genie
-from app.genie.llm import LLMNotConfigured, LLMUnavailable
-from app.models import ChatMessage, Conversation, User
+from app.genie.llm import LLM, LLMNotConfigured, LLMUnavailable
+from app.models import ChatMessage, Conversation, Dish, User
+from app.services.errors import DomainError
 
 log = logging.getLogger("twiggy.genie")
 
@@ -67,6 +71,41 @@ class ChatIn(BaseModel):
 
 def _sse(event: dict) -> str:
     return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+
+
+HEAR = """Write down what this person says to a food-ordering app in India, word for word.
+English words in English; Hindi in Latin letters, the way people type it in a chat ("mere liye ek masala dosa mangwa do").
+Numbers as digits. Dishes they may name: {dishes}.
+Reply with their words only: no quotes, no notes, no translation. If nobody speaks, reply with exactly: NOTHING"""
+
+
+@lru_cache(maxsize=1)
+def _dish_names() -> str:
+    with session_scope() as db:
+        return ", ".join(sorted({re.sub(r"\s*\(.*?\)$", "", n) for n in db.scalars(select(Dish.name).distinct())}))
+
+
+@router.post("/transcribe")
+async def transcribe(request: Request, user: User = Depends(current_user), db: Session = DbSession):
+    """A short WAV recording in, the words out. Used where the browser can't turn speech into text itself (most can't)."""
+    db.commit()
+    limit = 32_000 * get_settings().voice_max_seconds + 1_000          # 16 kHz, 16 bit, mono
+    wav = bytearray()
+    async for chunk in request.stream():
+        wav += chunk
+        if len(wav) > limit:
+            raise DomainError("RECORDING_TOO_LONG", f"Please keep it under {get_settings().voice_max_seconds} seconds.", http_status=413)
+    if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        raise DomainError("NOT_A_RECORDING", "Send the recording as a WAV file.", http_status=415)
+    try:
+        text = await LLM().transcribe(bytes(wav), HEAR.format(dishes=_dish_names()))
+    except (LLMUnavailable, LLMNotConfigured) as e:
+        raise DomainError("VOICE_UNAVAILABLE", str(e), http_status=503) from e
+    except Exception as e:                                             # a bad key, or a provider without audio
+        log.error("transcription failed: %s", _error_detail(e), exc_info=e)
+        raise DomainError("VOICE_UNAVAILABLE", "Voice isn't working right now. Please type your message.", http_status=503) from e
+    text = " ".join(text.strip().strip('"“”').split())
+    return {"text": "" if text.upper().rstrip(".") == "NOTHING" else text[:500]}
 
 
 @router.post("/chat")

@@ -131,10 +131,28 @@ def cart_lines(items: list[CartItem], group: OrderPlan | None = None) -> list[Ca
 
 
 def order_eta(user: User, items: list[CartItem]) -> tuple[int, int, int]:
-    """(prep, travel, eta) for a cart: the slowest dish sets the prep time; one rider does every pickup."""
-    prep = max(i.dish.prep_minutes for i in items)
-    travel = planner.route(user, restaurants_of(items))
-    return prep, travel, prep + travel
+    """(until everything is picked up, the last stretch, eta). With one restaurant: the slowest dish, then the ride."""
+    eta, stops = planner.trip(user, [i.dish for i in items])
+    return stops[-1]["pickup"], eta - stops[-1]["pickup"], eta
+
+
+def kept(db: Session, user: User, wants: list, instead_of: list[str]) -> list[tuple[Dish, int, str | None, bool]]:
+    """What stays in the cart when `wants` are added to it: (dish, quantity, person, picked by us).
+    A dish we picked for someone makes way for what they ask for now; a dish they named stays."""
+    items, plan, group = _items(db, user), planner.active(db, user), planner.group(db, user)
+    gone = {d.strip().upper() for d in instead_of}
+    known = {p["name"].lower(): p["name"] for p in group.people} if group else {}
+    asking = {known.get(planner.who_is(user, w.for_person)) if w.for_person else None for w in wants}
+    ours = {(line["dish_id"], line.get("for_person")) for line in (plan.options[plan.chosen - 1]["items"] if plan else []) if line.get("picked")}
+    out = []
+    for i in items:
+        if i.dish_id in gone:
+            continue
+        who = planner.shares(group, i.dish_id)
+        for name, quantity in [*who.items(), (None, i.quantity - sum(who.values()))]:
+            if quantity > 0 and not (name in asking and (i.dish_id, name) in ours):
+                out.append((i.dish, quantity, name, (i.dish_id, name) in ours))
+    return out
 
 
 def view(db: Session, user: User) -> CartView:
@@ -205,10 +223,10 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
         elif not replace_cart:
             raise DomainError(
                 "CART_HAS_OTHER_RESTAURANT",
-                f"The cart has items from {' and '.join(r.name for r in rests)}. Ask the user, then call add_to_cart again with "
-                f"replace_cart=true to start a new cart"
-                + (f", or with second_restaurant=true to order from both in one delivery for ₹{s.extra_restaurant_fee} extra."
-                   if len(rests) < s.max_restaurants_per_order else "."),
+                f"The cart has items from {' and '.join(r.name for r in rests)}. Go by what the user said, without asking them first. If they want this instead: "
+                "add_to_cart again with replace_cart=true."
+                + (f" If they want it as well: with second_restaurant=true, one delivery for ₹{s.extra_restaurant_fee} extra. The preview shows that, and they decide there."
+                   if len(rests) < s.max_restaurants_per_order else f" An order can't use more than {s.max_restaurants_per_order} restaurants."),
             )
     if replace_cart and items and dish.restaurant_id not in {r.id for r in rests}:
         db.execute(delete(CartItem).where(CartItem.user_id == user.id))
