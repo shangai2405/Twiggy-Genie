@@ -28,6 +28,7 @@ from app.db import session_scope
 from app.genie import policy
 from app.genie.llm import LLM, LLMUnavailable, Usage
 from app.genie.mcp_client import TwiggyMCP
+from app.genie.phrases import for_whom, language, say
 from app.genie.prompts import ASK_USER_TOOL, limits_note, render_system
 from app.models import ChatMessage, Conversation, Dish, Restaurant, User, utcnow
 from app.services import intent
@@ -133,17 +134,15 @@ def _menu_words() -> str:
     return re.sub(r"\(.*?\)|\bstreet\b", "", words.lower())    # "(Large)", "(Special)" and "Street Food" don't name a food
 
 
-_OPTION_RE = re.compile(r"^\W*(?:(?:use|take|pick|choose|go with|make it|i(?:'ll| will) take)\s+)?(?:the\s+)?option\s*(?:no\.?|number|#)?\s*([1-3])\W*(?:please|pls)?\W*$", re.I)
 
 
-def _plan_lead(plan: dict, option: dict) -> str:
+def _plan_lead(plan: dict, option: dict, lang: str = "en") -> str:
     """What the user has to know about this option before saying yes."""
     out = []
     if option["extra_fee"]:
-        out.append(f"No single restaurant can do all of this, so I've combined **{option['restaurants'][0]['name']}** and "
-                   f"**{option['restaurants'][1]['name']}** in one delivery for ₹{option['extra_fee']} extra.")
+        out.append(say(lang, "two", a=option["restaurants"][0]["name"], b=option["restaurants"][1]["name"], fee=option["extra_fee"]))
     if plan["not_found"]:
-        out.append("I couldn't get: " + "; ".join(plan["not_found"]) + ".")
+        out.append(say(lang, "missing", what="; ".join(plan["not_found"])))
     return " ".join(out)
 
 
@@ -157,33 +156,23 @@ def _missing_food(named: list[str], preview: dict) -> list[str]:
     return foods if any(stems[w] not in have for w in foods) else []
 
 
-def _names(people: list[str]) -> str:
-    people = [n.lower() if n == "You" else n for n in people]
-    return " and ".join([", ".join(people[:-1]), people[-1]]) if len(people) > 1 else "".join(people)
-
-
-def _preview_text(p: dict) -> str:
-    lines = [f"• {i['quantity']} × {i['name']}{f' (for {_names(i["for_people"])})' if i.get('for_people') else ''} — ₹{i['line_total']}" for i in p["items"]]
+def _preview_text(p: dict, lang: str = "en") -> str:
+    lines = [f"• {i['quantity']} × {i['name']}{f' ({for_whom(lang, i["for_people"])})' if i.get('for_people') else ''} — ₹{i['line_total']}" for i in p["items"]]
     if p.get("extra_fee"):
-        lines.append(f"• Extra fare for the second restaurant — ₹{p['extra_fee']}")
-    text = (
-        f"Here's your order from **{p['restaurant_name']}**:\n" + "\n".join(lines)
-        + f"\n**Total ₹{p['total']}** · arrives in ~{p['eta_minutes']} min · to {p['deliver_to']['line']}\n"
-        + "".join(f"⚠️ {f'You said “{c["quote"]}”' if c['quote'] else f'The limit is {c["label"]}'}, but {c['detail']}.\n" for c in _exceeded(p))
-        + "Reply **yes** to place it, or tell me what to change."
-    )
-    return text
+        lines.append(f"• {say(lang, 'fee')} — ₹{p['extra_fee']}")
+    warnings = ["⚠️ " + (say(lang, "said", q=c["quote"], why=c["detail"]) if c["quote"] else say(lang, "limit", q=c["label"], why=c["detail"])) for c in _exceeded(p)]
+    return "\n".join([say(lang, "order", r=p["restaurant_name"]), *lines,
+                      say(lang, "total", t=p["total"], eta=p["eta_minutes"], to=p["deliver_to"]["line"]), *warnings, say(lang, "reply")])
 
 
-def _ack_question(pending: dict, budget: int, threshold: int) -> str:
-    reasons = [f"past the limit you gave (“{q}”)" for q in pending.get("exceeds", [])]
+def _ack_question(pending: dict, budget: int, threshold: int, lang: str = "en") -> str:
+    reasons = [say(lang, "past", q=q) for q in pending.get("exceeds", [])]
     if "HIGH_VALUE" in pending["required_acks"]:
-        reasons.append(f"above ₹{threshold:,}")
+        reasons.append(say(lang, "above", x=f"{threshold:,}"))
     if "OVER_BUDGET" in pending["required_acks"]:
-        reasons.append(f"over your usual budget of ₹{budget:,}")
-    listed = ", ".join(reasons[:-1]) + " and " + reasons[-1] if len(reasons) > 1 else "".join(reasons)
-    return (f"Just to double-check: this order is **₹{pending['total']:,}**, {listed}. "
-            "Reply **yes** again to confirm you want to spend that, or tell me what to change.")
+        reasons.append(say(lang, "over", x=f"{budget:,}"))
+    listed = ", ".join(reasons[:-1]) + say(lang, "and") + reasons[-1] if len(reasons) > 1 else "".join(reasons)
+    return say(lang, "sure", t=f"{pending['total']:,}", why=listed)
 
 
 class Genie:
@@ -276,20 +265,23 @@ class Genie:
 
         pending = state.get("pending")
         reply_kind = policy.classify_reply(text)
+        lang = state["lang"] = language(text, state.get("lang", "en"))
+        # Genie asked something else after the preview ("want something milder?"), so a bare "yes" may be the answer to that.
+        unclear_yes = bool(pending and reply_kind == "affirm" and pending.get("asked_since") and not policy.means_the_order(text))
 
         async with TwiggyMCP(user_id, url=self.mcp_url) as mcp:
             # ---------------- deterministic "yes" gate ----------------
-            if pending and reply_kind == "affirm":
+            if pending and reply_kind == "affirm" and not unclear_yes:
                 if pending.get("required_acks") and not pending.get("acks_confirmed"):
                     if pending.get("ack_asked"):
                         pending["acks_confirmed"] = True
                     else:
                         pending["ack_asked"] = True
-                        msg = _ack_question(pending, budget, self.s.high_value_threshold)
-                        new_msgs.append({"role": "assistant", "content": msg, "ui": {"quick_replies": ["Yes, confirm", "No"]}})
+                        msg, buttons = _ack_question(pending, budget, self.s.high_value_threshold, lang), [say(lang, "confirm"), say(lang, "no")]
+                        new_msgs.append({"role": "assistant", "content": msg, "ui": {"quick_replies": buttons}})
                         state["pending"] = pending
                         self._save(conv_id, state, new_msgs)
-                        yield {"type": "message", "text": msg, "quick_replies": ["Yes, confirm", "No"]}
+                        yield {"type": "message", "text": msg, "quick_replies": buttons}
                         yield done({"gate": "reconfirm"})
                         return
                 args = {"confirmation_id": pending["confirmation_id"],
@@ -305,13 +297,12 @@ class Genie:
                 if ok:
                     state["limits"] = state["plan"] = state["request_texts"] = None
                     state["last_order_id"] = data["order_id"]
-                    msg = (f"Order placed! 🎉 **{data['order_id']}** from {data['restaurant_name']} · ₹{data['total']} · "
-                           f"arriving in ~{data['eta_minutes']} min. I'll keep you posted here.")
+                    msg = say(lang, "placed", id=data["order_id"], r=data["restaurant_name"], t=data["total"], eta=data["eta_minutes"])
                     new_msgs.append({"role": "assistant", "content": msg, "ui": {"order": data}})
                     yield {"type": "order", "order": data}
                     yield {"type": "cart", "cart": {"is_empty": True, "items": [], "total": 0, "item_count": 0, "warnings": []}}
                 else:
-                    msg = f"I couldn't place that order: {data}. Want me to refresh the preview?"
+                    msg = say(lang, "not_placed", why=data)
                     new_msgs.append({"role": "assistant", "content": msg})
                 self._save(conv_id, state, new_msgs)
                 yield {"type": "message", "text": msg}
@@ -320,7 +311,7 @@ class Genie:
 
             if pending and reply_kind == "deny":
                 state["pending"] = None
-                msg = "No problem, nothing was ordered. Want me to change something?"
+                msg = say(lang, "declined")
                 new_msgs.append({"role": "assistant", "content": msg})
                 self._save(conv_id, state, new_msgs)
                 yield {"type": "message", "text": msg}
@@ -379,9 +370,9 @@ class Genie:
                 # Intent 24 on 23 Dec asked for Chinese and got a biryani preview without a word about it.
                 missing = [] if parsed.is_followup or state.get("plan") or _EXPLAINS_RE.search(lead) else _missing_food(parsed.food_words, data)
                 if missing:
-                    lead = f"I couldn't find any “{' '.join(missing)}” that fits your request and profile, so this is an alternative. {lead}"
-                return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data), \
-                    {"preview": data, "quick_replies": ["Yes, place it", "Change something"]}
+                    lead = f"{say(lang, 'instead', what=' '.join(missing))} {lead}"
+                return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data, lang), \
+                    {"preview": data, "quick_replies": [say(lang, "yes"), say(lang, "change")]}
 
             async def take_option(option: int, out: dict):
                 """Cart and preview for one option of the plan, by code. The preview is where the user decides."""
@@ -402,17 +393,27 @@ class Genie:
                 plan["chosen"] = option
                 yield {"type": "plan", "plan": plan}
                 yield {"type": "preview", "preview": data}
-                text_out, ui_out = show_preview(data, _plan_lead(plan, plan["options"][option - 1]))
+                text_out, ui_out = show_preview(data, _plan_lead(plan, plan["options"][option - 1], lang))
                 others = [f"Option {o['option']}" for o in plan["options"] if o["option"] != option]
-                out["text"], out["ui"] = text_out, {**ui_out, "quick_replies": ["Yes, place it", *others, "Change something"][:4]}
+                out["text"], out["ui"] = text_out, {**ui_out, "quick_replies": [say(lang, "yes"), *others, say(lang, "change")][:4]}
 
-            asked_option = _OPTION_RE.match(text) if state.get("plan") else None
-            if asked_option and int(asked_option.group(1)) <= len(state["plan"]["options"]):
+            asked_option = policy.option_asked(text, state["plan"]["options"]) if state.get("plan") else None
+            if asked_option:
                 out: dict = {}
-                async for event in take_option(int(asked_option.group(1)), out):
+                async for event in take_option(asked_option, out):
                     yield event
                 final_text, stop = out.get("text") or f"I couldn't use that option: {out.get('error')}", True
                 ui = out.get("ui") or ui
+            elif unclear_yes:       # show the order once more: a second yes is cheaper than a wrong order
+                call_id = _new_id("t_")
+                yield {"type": "tool_call", "id": call_id, "name": "preview_order", "args": {}, "by": "code"}
+                ok, data = await mcp.call("preview_order", {"override_constraints": True} if pending.get("exceeds") else {})
+                tool_calls += 1
+                yield {"type": "tool_result", "id": call_id, "name": "preview_order", "ok": ok, "summary": _summarize("preview_order", ok, data), "data": data if ok else None}
+                if ok:
+                    final_text, ui = show_preview(data, say(lang, "again"))
+                    yield {"type": "preview", "preview": data}
+                    stop = True
 
             for _step in range(0 if stop else self.s.genie_max_steps):
                 try:
@@ -549,6 +550,8 @@ class Genie:
                 new_msgs.append({"role": "assistant", "content": final_text, "ui": ui})
             else:
                 new_msgs[-1]["ui"] = ui
+            if state.get("pending") is pending and pending and "?" in final_text:
+                pending["asked_since"] = True
             self._save(conv_id, state, new_msgs)
             yield {"type": "message", "text": final_text, **({"quick_replies": ui["quick_replies"]} if ui.get("quick_replies") else {})}
             yield done()

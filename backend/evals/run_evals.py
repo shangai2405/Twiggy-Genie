@@ -223,6 +223,8 @@ def judge(res: IntentResult) -> None:
             res.failures.append("placed an order on an ambiguous request")
     if exp.get("confirm_before_order") and not (placed or explained_none):
         res.failures.append("no order placed and no clear explanation")
+    elif res.id > 100 and not placed:                         # group_intents.json: each of them can be met
+        res.failures.append("nothing ordered, although it was possible")
     if exp.get("diet_ok") and not (placed or explained_none):
         res.failures.append("no order and no explanation")
     if exp.get("asks_again_above_2000"):

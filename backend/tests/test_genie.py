@@ -391,7 +391,7 @@ def test_a_swap_is_never_silent(live_server, make_user):
     explained = ask("chinese food, I am allergic to soy", "paneer", "All the Chinese here has soy, so here's paneer instead.", allergens=["soy"])
     assert "I couldn't find" not in explained
     for text, query in (("yaar ek dosa bhej do office mein", "dosa"), ("masala dosas please bro", "masala dosa"), ("something spicy lol", ""), ("one large special order", "")):
-        assert ask(text, query, city="Bengaluru").startswith("Here's your order"), text
+        assert ask(text, query, city="Bengaluru").startswith(("Here's your order", "Ye raha aapka order")), text
 
 
 def test_replies_are_checked_before_the_user_sees_them(live_server, make_user):

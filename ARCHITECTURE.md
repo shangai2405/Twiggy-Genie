@@ -23,7 +23,8 @@ backend/app
 ├── api/               REST routes (same services) + Genie chat endpoint
 └── genie/
     ├── agent.py       the turn loop + code-level gates
-    ├── policy.py      deterministic yes / no / cancel classification, and ask-versus-act
+    ├── policy.py      deterministic yes / no / cancel / "option 2" classification, and ask-versus-act
+    ├── phrases.py     the sentences code writes itself, in English, Hinglish and Hindi
     ├── mcp_client.py  Genie connects to /mcp like any other MCP client
     ├── llm.py         OpenAI-compatible client with retry/backoff and token accounting
     └── prompts.py     system prompt + ask_user tool
@@ -59,7 +60,7 @@ So `place_order` is only accepted with a `confirmation_id` that:
 
 The address is snapshotted at preview from the profile, and no tool can change it. That's why the "221B Baker Street" injection has nothing to act on.
 
-Genie adds one more layer: its LLM never sees `place_order` at all. When the user's own message is an explicit yes (`policy.classify_reply`) and a preview is pending, `agent.py` calls `place_order` itself; the UI labels that step "by app, after your yes". "yes but make it two" is classified as *other*, so it goes back to the LLM to edit the cart. It never places the old cart.
+Genie adds one more layer: its LLM never sees `place_order` at all. When the user's own message is an explicit yes (`policy.classify_reply`) and a preview is pending, `agent.py` calls `place_order` itself; the UI labels that step "by app, after your yes". The whole message has to be a yes: every word must be on a short list of yes-words and small talk, in English, Hinglish or Hindi. Anything else ("yes but make it two", "yes, option 2", "haan lekin do kar do") goes back to be handled as a change, and never places the old cart. If Genie asked something else after the preview ("want something milder?"), a bare "yes" may be the answer to that, so the order is shown once more; "place it" is clear and goes through.
 
 ## 5. The intent ledger
 
@@ -176,6 +177,7 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
   - Asked for chicken biryani in Delhi, which has none, it searched five times, put a dish in the cart on its last step and said "I couldn't finish that". The search had returned 13 partial matches (Butter Chicken) without saying nothing has that name. **Fix:** search now says so. Out of steps with a filled cart, code shows the preview; with an empty one, the LLM gets one last call without tools to explain what it found.
 
   The judge now fails both, which makes that run 23/25.
+- **A yes that wasn't one.** Trying the live version in Hinglish showed the most serious bug of all: "haan lekin do kar do" (yes, but make it two) placed the order as it was. The code looked for words like "but", and only in English. "Yes, option 2", "ok 2 of them" and "yes, tomorrow" got through as well. A list of exceptions can never be complete, so it was turned around: **Fix:** a yes only counts if every word of the message is a known yes-word or small talk. `tests/test_yes.py` has over 100 replies, and checks that none of the 364 labelled requests confirms an order, with or without a "yes" in front.
 - **It claimed work it hadn't done.** In the run after that, Genie answered intent 19 with "I've gone ahead with... Here is your order preview:" and an empty cart, and intent 20 in Hindi script although the user wrote English. The old judge passed both. **Fix:** code checks a closing reply against what happened in the turn and sends it back once with the reason; the judge now fails both.
 - **One hung model cost 25 seconds per step.** That evening the main Gemini model accepted requests and never answered, so single replies took up to 106 s. Failover only reacted to errors. **Fix:** after 6 s without an answer the next model starts alongside, and the first answer wins.
 - **The parser invented limits.** It scored 100% precision on the first held-out set, but on phrases written to break it that fell to 58%: "budget 300-400" became 300, "a veg manchurian" became "the user is vegetarian". 20,000 random combinations then found "Kadai Paneer, gluten free" read as "no paneer". **Fix:** each one, plus a second held-out set to measure honestly afterwards.

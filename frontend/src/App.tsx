@@ -218,7 +218,7 @@ export default function App() {
         )} />
         {sheet && <div className="sheet-bg" onClick={() => setSheet(false)} />}
         <CartPanel cart={cart} unchecked={unchecked} preview={preview} order={order} busy={busy} open={sheet} onClose={() => setSheet(false)}
-          onConfirm={() => { setSheet(false); send("yes"); }} onChange={() => { setSheet(false); send("I want to change something"); }} onCancelOrder={cancelOrder} />
+          onConfirm={() => { setSheet(false); send("Yes, place it"); }} onChange={() => { setSheet(false); send("I want to change something"); }} onCancelOrder={cancelOrder} />
       </div>
       {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} onLogout={logout} />}
     </div>

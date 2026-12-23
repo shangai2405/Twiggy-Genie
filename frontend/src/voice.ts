@@ -29,7 +29,7 @@ export function speak(text: string) {
   if (!("speechSynthesis" in window)) return;
   window.speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text.slice(0, 400));
-  u.lang = "en-IN";
+  u.lang = /[\u0900-\u097F]/.test(text) ? "hi-IN" : "en-IN";
   u.rate = 1.05;
   window.speechSynthesis.speak(u);
 }

@@ -79,7 +79,34 @@ def test_the_list_of_people_is_checked_against_the_words(make_user):
         said = planner.plan(db, u, [want("butter chicken", "Rahul"), want("dal makhani", "me")], meat, "butter chicken for Rahul and dal makhani for me")
         assert "Chicken" in dishes(db, said.options[0])["Rahul"].name and "vegetarian" in said.people[0].limits
         # the user's own diet can't be loosened at all
-        assert "vegetarian" in planner.plan(db, u, [], [PlanPersonIn(name="me", diet="nonveg")], "anything, even chicken").people[0].limits
+        me = PlanPersonIn(name="me", diet="nonveg")
+        assert "vegetarian" in planner.plan(db, u, [], [me, PlanPersonIn(name="Rahul")], "anything, even chicken").people[0].limits
+        alone = planner.plan(db, u, [want("chicken", "me")], [me], "anything, even chicken")
+        assert not alone.options and "chicken" in alone.not_found[0]
+
+
+def test_me_alone_is_not_a_group(make_user):
+    """What the real LLM sent for "Masala dosa and butter chicken in one order"."""
+    with session_scope() as db:
+        u = db.get(User, make_user(diet="nonveg", city="Pune", budget=2000))
+        wants, me = [want("Masala dosa", "me"), want("Butter chicken")], [PlanPersonIn(name="me")]
+        p = planner.plan(db, u, wants, me, "Masala dosa and butter chicken in one order")
+        assert not p.people and all(i.for_person is None for i in p.options[0].items) and p.options[0].extra_fee == 40
+        assert not cart.fill(db, u, p.plan_id, 1).people
+        me = [PlanPersonIn(name="me", allergens=["dairy"], max_price=500)]                        # limits the LLM heard still count
+        assert all("dairy" not in db.get(Dish, i.dish_id).allergens for o in planner.plan(db, u, [want("dosa")], me, "x").options for i in o.items)
+        assert all(o.total <= 500 for o in planner.plan(db, u, wants, [PlanPersonIn(name="me", max_price=500)], "x").options)
+        assert planner.plan(db, u, [], [PlanPersonIn(name="me")], "something for me").options
+
+
+def test_a_dish_called_exactly_that_comes_first(make_user):
+    with session_scope() as db:
+        u = db.get(User, make_user(diet="nonveg", city="Pune", budget=2000))
+        for text in ("Masala dosa and butter chicken", "the cheapest masala dosa and butter chicken"):
+            p = planner.plan(db, u, [want("Masala  Dosa"), want("butter chicken")], [], text)
+            assert p.options and all(o.items[0].name.startswith("Masala Dosa") for o in p.options)
+        assert planner.plan(db, u, [want("mysore masala dosa")], [], "x").options[0].items[0].name.startswith("Mysore")
+        assert planner.plan(db, u, [want("paneer")], [], "x").options                                # nothing is called just that
 
 
 def test_the_users_own_name_means_the_user(make_user):
@@ -177,7 +204,7 @@ def test_cheapest_is_the_cheapest_and_a_tight_budget_still_finds_it(make_user):
         kitchens = [r for r in db.scalars(select(Restaurant).where(Restaurant.city == u.city)) if catalog.can_take_orders(r)[0]]
 
         def lowest(dish):
-            return min(d.price for r in kitchens for d in r.dishes if catalog.covers(catalog.tokens(dish), d, r) and not planner.conflicts(u, [eater], d))
+            return min(d.price for r in kitchens for d in r.dishes if d.name.lower().startswith(dish) and not planner.conflicts(u, [eater], d))
         true = lowest("masala dosa") + lowest("butter chicken") + 40
         wants = [want("masala dosa"), want("butter chicken")]
         assert planner.plan(db, u, wants, [], "cheapest please").options[0].total == true

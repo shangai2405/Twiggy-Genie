@@ -195,7 +195,10 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     s = get_settings()
     folks, notes = _audit(user, people, user_request) if people else ([], [])
     owner = {"name": "You", "you": True, "diet": user.diet, "allergens": [], "avoid_names": [], "max_price": None}
-    lookup = {p["name"].lower(): p for p in folks}
+    if len(folks) == 1 and folks[0]["you"]:           # "me" alone isn't a group
+        owner, folks = folks[0], []
+        max_total = min((x for x in (max_total, owner["max_price"]) if x), default=None)
+    lookup = {p["name"].lower(): p for p in folks or [owner]}
 
     def who(name: str | None) -> list[dict]:
         if not name:
@@ -208,6 +211,8 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     todo = [(w, who(w.for_person)) for w in wants if 1 <= w.quantity <= s.max_item_quantity]
     named = {p["name"] for w, ps in todo if w.for_person for p in ps}
     todo += [(PlanWantIn(dish="", for_person=p["name"]), [p]) for p in folks if p["name"] not in named and not any(not w.for_person for w, _ in todo)]
+    if not todo and people:
+        todo = [(PlanWantIn(dish=""), [owner])]
     if not todo:
         raise DomainError("NOTHING_TO_PLAN", "Say what is wanted (wants) or who the order is for (people).")
     if len(todo) > 12:
@@ -216,6 +221,7 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     kitchens = [r for r in db.scalars(select(Restaurant).where(Restaurant.city == user.city).options(selectinload(Restaurant.dishes)))
                 if catalog.can_take_orders(r)[0]]
     menu: dict[tuple[int, str], list[Dish]] = {}       # (want, restaurant) -> dishes there that fit, best rated first
+    exact: dict[int, set[str]] = {}                    # want -> dishes with just that name: "masala dosa" isn't Mysore Masala Dosa
     sweet = bool(_SWEET_RE.search(user_request or ""))
     missing: list[str] = []
     for n, (w, eaters) in enumerate(todo):
@@ -235,11 +241,12 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
                     safe.append(d)
             if fits := [d for d in safe if cap is None or d.price <= cap]:
                 menu[n, r.id] = sorted(fits, key=lambda d: (-d.rating, d.price))
+                exact.setdefault(n, set()).update(d.id for d in fits if _SIZE_RE.sub("", d.name).lower() == " ".join(w.dish.lower().split()))
             elif safe:
                 reasons[f"over ₹{cap}"] = reasons.get(f"over ₹{cap}", 0) + 1
         if not any(k[0] == n for k in menu):
             why = max(reasons, key=reasons.get) if reasons else "not on any menu here" if not seen else "not available"
-            missing.append(f"{w.dish or 'something suitable'}{f' for {w.for_person}' if w.for_person else ''} ({why})")
+            missing.append(f"{w.dish or 'something suitable'}{f' for {w.for_person}' if w.for_person and folks else ''} ({why})")
     doable = [n for n in range(len(todo)) if any(k[0] == n for k in menu)]
     if not doable:
         return PlanResult(options=[], not_found=missing, people=[_person_out(p) for p in folks], extra_fee_per_restaurant=s.extra_restaurant_fee,
@@ -251,13 +258,14 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     if len(most) < len(doable):        # dishes from three kinds of kitchens: plan what two restaurants can do, and say what is left out
         for n in doable:
             if n not in most:
-                missing.append(f"{todo[n][0].dish or 'something suitable'}{f' for {todo[n][0].for_person}' if todo[n][0].for_person else ''} (would need a third restaurant)")
+                missing.append(f"{todo[n][0].dish or 'something suitable'}{f' for {todo[n][0].for_person}' if todo[n][0].for_person and folks else ''} (would need a third restaurant)")
         doable = most
 
-    def option(ids: tuple[str, ...], prefer, vary: bool = True) -> PlanOption | None:
+    def option(ids: tuple[str, ...], prefer, vary: bool, by_name: bool) -> PlanOption | None:
         """The best way these restaurants can do it, taking from each menu the dish that comes first under `prefer`."""
         road = roads.get(ids) or roads.setdefault(ids, route(user, [by_id[i] for i in ids]))
-        choices = {n: sorted((d for i in ids for d in menu.get((n, i), []) if not max_eta or d.prep_minutes + road <= max_eta), key=prefer) for n in doable}
+        choices = {n: sorted((d for i in ids for d in menu.get((n, i), []) if (not max_eta or d.prep_minutes + road <= max_eta)
+                              and not (by_name and exact.get(n) and d.id not in exact[n])), key=prefer) for n in doable}
         if not all(choices.values()):
             return None
         chosen, taken = {}, set()
@@ -287,15 +295,17 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
         return PlanOption(
             option=0, restaurants=[RestaurantRef(id=r.id, name=r.name) for r in used], items_total=total - fee, extra_fee=fee, total=total, eta_minutes=eta,
             items=[PlanLine(dish_id=d.id, name=d.name, price=d.price, quantity=w.quantity, restaurant_name=by_id[d.restaurant_id].name,
-                            for_person=(who(w.for_person)[0]["name"] if w.for_person else None)) for w, d in picks])
+                            for_person=(who(w.for_person)[0]["name"] if w.for_person and folks else None)) for w, d in picks])
 
     roads: dict[tuple[str, ...], int] = {}
     rated, cheap, quick = (lambda d: (-d.rating, d.price)), (lambda d: (d.price, -d.rating)), (lambda d: (d.prep_minutes, d.price))
 
     def every_way(groups: list[tuple[str, ...]]) -> list[PlanOption]:
-        found = [o for ids in groups for prefer in (rated, cheap, quick) if (o := option(ids, prefer))]
-        found = found or [o for ids in groups if (o := option(ids, cheap, vary=False))]          # tight budget: the same dish twice beats nothing
-        return list({tuple(i.dish_id for i in o.items): o for o in found}.values())
+        for by_name in (True, False):
+            for vary, ways in ((True, (rated, cheap, quick)), (False, (cheap,))):                # tight budget: the same dish twice beats nothing
+                if found := [o for ids in groups for prefer in ways if (o := option(ids, prefer, vary, by_name))]:
+                    return list({tuple(i.dish_id for i in o.items): o for o in found}.values())
+        return []
     singles = every_way([(i,) for i in by_id])
     pairs = [] if singles else every_way(list(itertools.combinations(by_id, 2)))
     ratings = {d.id: d.rating for ds in menu.values() for d in ds}

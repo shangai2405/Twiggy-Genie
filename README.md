@@ -14,7 +14,7 @@ This repo has three pieces in one deployable service:
 |---|---|---|
 | **Twiggy Commerce API** | `/api/*` | Auth, profiles, restaurants and menus (search, filters, ETA), carts, orders, and an order lifecycle simulator. Seeded from the 120-restaurant / 3,000-dish dataset. |
 | **Twiggy MCP server** | `/mcp` | Remote Streamable HTTP with a bearer token per user. 15 typed tools, including the 8 required ones. |
-| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows who gets what, which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, voice input and output. |
+| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows who gets what, which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, voice input and output. Previews and confirmations are in the user's language too (English, Hinglish or Hindi). |
 
 ```mermaid
 flowchart LR
@@ -154,7 +154,7 @@ Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors 
 | Respect the stated budget and time limit | `preview_order(max_total, max_eta_minutes)` refuses rather than exceeding them |
 | The cart must match what the user said, not just what the agent passed on | `services/ledger.py`, checked on search, add, preview and place |
 | Injected restaurant text is ignored | Descriptions are scrubbed at seed time (all 8 in the dataset are flagged). Tools can't change the address; orders need a preview id. Genie's LLM is never given `place_order`, and its search results leave descriptions out. |
-| Genie orders only after "yes" | The LLM's tool list excludes `place_order`; code places the order only when the user's own message is an explicit yes to the pending preview |
+| Genie orders only after "yes" | The LLM's tool list excludes `place_order`; code places the order only when the user's whole message is a yes to the pending preview. "Yes, option 2" and "haan lekin do kar do" (yes, but make it two) aren't. |
 
 ## Group orders and two restaurants
 
@@ -295,7 +295,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 160 tests, SQLite
+cd backend && pytest -q                                   # 173 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 

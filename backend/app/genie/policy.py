@@ -9,47 +9,78 @@ import re
 
 from app.services.intent import ParsedIntent
 
-_AFFIRM = [
-    r"yes", r"y", r"yeah", r"yep", r"yup", r"ya", r"yess+", r"sure", r"ok", r"okay", r"okk+", r"k",
-    r"confirm(ed)?", r"place( it| the order| order)?", r"go ahead", r"do it", r"please do", r"go for it",
-    r"sounds good", r"perfect", r"absolutely", r"correct", r"done", r"order it", r"book it",
-    r"haan?", r"ha+n*", r"han ji", r"haan ji", r"ji", r"theek hai", r"thik hai", r"kar do", r"order kar do",
-    r"chalega", r"bilkul",
+# A yes places an order, so the whole message has to be a yes. Looking for a "but" isn't enough: "yes, option 2", "ok 2 of them"
+# and "haan lekin do kar do" all start with a yes and mean something else. Every word must be covered by one of these lists.
+_ORDER_IT = [      # a yes that can only be about the order
+    r"place(?: it| this| that| the order| my order| order)?", r"order (?:it|this|that|now)", r"order place(?: karo| kar ?do)?", r"book(?: it| this| that)?", r"confirm(?:ed)?(?: it)?",
+    r"order kar(?:o|do| ?do| ?de| ?dena| ?dijiye)", r"bhej(?:o|do| ?do| ?de| ?dijiye)", r"man?gwa(?:o|do| ?do| ?de| ?dijiye)", r"laga ?do",
 ]
-_DENY = [r"no", r"nope", r"nah", r"don'?t", r"do not", r"stop", r"wait", r"hold on", r"not now",
-         r"nahi?n?", r"mat", r"ruk(o)?", r"cancel( it)?", r"never ?mind"]
-_MODIFIERS = re.compile(
-    r"\b(but|instead|change|swap|remove|add|make it|less|more|without|except|also|replace|different|another|"
-    r"spicier|milder|cheaper|extra|only|just one|two|three|four|five|double|half)\b",
-    re.I,
-)
-_AFFIRM_RE = re.compile(r"^(?:" + "|".join(_AFFIRM) + r")\b", re.I)
-_DENY_RE = re.compile(r"^(?:" + "|".join(_DENY) + r")\b", re.I)
+_YES = [
+    r"y+e+s+", r"y", r"ye+a+h?", r"yep", r"yup", r"ya+", r"sure", r"o+k+", r"okay+", r"k", r"alright", r"all right", r"go ahead", r"go for it", r"do it",
+    r"do that", r"please do", r"proceed", r"(?:sounds|looks|all) good", r"perfect", r"absolutely", r"definitely", r"of course", r"correct", r"done",
+    r"h+a+n*", r"ji", r"th?ee?k(?: hai)?", r"kar(?:o|do| ?do| ?de| ?dena| ?dijiye)", r"chalega", r"bilkul", r"pakka", r"sahi(?: hai)?", r"zaroor",
+]
+_NO = [
+    r"no+", r"nope", r"na+h+", r"do ?nt", r"do not", r"stop", r"wait", r"hold on", r"not (?:now|yet|today)", r"later", r"nahi+n?", r"mat", r"ruko?", r"baad mein",
+    r"rehne ?do", r"chh?od(?:o| ?do)", r"cancel(?: it| this| that| the order| order)?", r"never ?mind", r"forget it", r"leave it",
+]
+_AROUND = [        # says nothing by itself
+    r"please", r"pls", r"plz", r"bhai", r"yaar", r"bro", r"sir", r"thanks", r"thank you", r"thank u", r"a lot", r"genie", r"the", r"and", r"then", r"now", r"abhi", r"jaldi", r"quickly",
+    r"(?:it|this|that)(?: is)?", r"its", r"thats", r"na", r"fine", r"good", r"great", r"nice", r"cool", r"lovely", r"awesome", r"amazing", r"super", r"yummy", r"looks", r"sounds", r"works", r"again", r"phir se", r"so", r"bas", r"for me",
+    r"i", r"im", r"am", r"want(?: to| it| this| that)?", r"spend that", r"lets", r"go", r"with", r"order", r"my order", r"karna hai", r"chahiye",
+]
+_HINDI_YES = r"(?:जी )?(?:हाँ|हां|हा)(?: जी)?|जी|ठीक है|बिल्कुल|पक्का|ओके|(?:ऑर्डर )?(?:कर दो|करो|कर दीजिए|कर दें)"
+_HINDI_NO = r"नहीं|नही|ना|मत करो|रुको|रहने दो|नहीं चाहिए"
+
+
+def _only(*phrases: str) -> re.Pattern:
+    return re.compile(r"(?:(?:" + "|".join(phrases) + r")(?: |$))+")
+
+
+_ALL_YES, _ALL_NO = _only(*_ORDER_IT, *_YES, *_AROUND, _HINDI_YES), _only(*_ORDER_IT, *_YES, *_NO, *_AROUND, _HINDI_YES, _HINDI_NO)
+_SOME_YES, _SOME_NO, _SOME_ORDER = (re.compile(r"(?:^| )(?:" + "|".join(p) + r")(?= |$)") for p in ([*_ORDER_IT, *_YES, _HINDI_YES], [*_NO, _HINDI_NO], _ORDER_IT))
 _CANCEL_RE = re.compile(r"\bcancel\b|\bband kar\b|\brad kar\b|\bmat bhej\b|\bcall off\b", re.I)
 
 
-_FILLER = {"please", "pls", "plz", "bhai", "yaar", "thanks", "thank", "you", "genie", "the"}
-
-
 def _norm(text: str) -> str:
-    words = re.sub(r"[^\w\s'₹]", " ", (text or "").lower()).split()
-    kept = [w for w in words if w not in _FILLER]
-    return " ".join(kept or words)
+    """Lower case, no punctuation or emoji. Digits and ₹ stay: "yes ₹300" is not just a yes."""
+    text = re.sub(r"['’]", "", (text or "").lower())
+    return " ".join(re.sub(r"[^\w\s₹%\u0900-\u0963]", " ", text).split())
 
 
 def classify_reply(text: str) -> str:
-    """'affirm' | 'deny' | 'other'. Conservative: anything that also asks for a
-    change is 'other', so "yes but make it two" never places the old cart."""
+    """'affirm' | 'deny' | 'other'. Only a message that is nothing but a yes is an 'affirm'."""
     t = _norm(text)
-    if not t or len(t.split()) > 8:
+    if not t or len(t.split()) > 10 or "?" in text or re.search(r"\bha+ ha+\b", t):       # "is it done?", "ha ha"
         return "other"
-    if _MODIFIERS.search(t):
-        return "other"
-    if _DENY_RE.match(t):
-        return "deny"
-    if _AFFIRM_RE.match(t):
-        return "affirm"
-    return "other"
+    if _SOME_NO.search(t):
+        return "deny" if _ALL_NO.fullmatch(t) else "other"
+    return "affirm" if _SOME_YES.search(t) and _ALL_YES.fullmatch(t) else "other"
+
+
+def means_the_order(text: str) -> bool:
+    """"Place it" can only be about the order. A bare "yes" may answer whatever Genie said last."""
+    return bool(_SOME_ORDER.search(_norm(text)))
+
+
+_NTH = {"1": 1, "one": 1, "first": 1, "1st": 1, "pehla": 1, "pehli": 1, "2": 2, "two": 2, "second": 2, "2nd": 2, "doosra": 2, "dusra": 2, "doosri": 2, "dusri": 2,
+        "3": 3, "three": 3, "third": 3, "3rd": 3, "teesra": 3, "teesri": 3}
+_PICK = (r"(?:(?:" + "|".join(_YES) + r"|please|pls|the|i|ill|will|want|take|use|pick|choose|switch|to|go|with|lets|give|me|make|it) )*")
+_AFTER_PICK = r"(?: (?:option|one|wala|wali|please|pls|chahiye|" + "|".join(_ORDER_IT) + r"|karo|kar ?do|lo|le lo))*"
+_NTH_RE = re.compile(rf"{_PICK}(?:option(?: no| number)? (?P<a>{'|'.join(_NTH)})|(?P<b>first|second|third|1st|2nd|3rd|pehl[ai]|d(?:oo|u)sr[ai]|teesr[ai])){_AFTER_PICK}")
+_KIND_RE = re.compile(rf"{_PICK}(?P<k>cheapest|sabse sast[ai]|quickest|fastest|sabse jaldi(?: wal[ai])?|best rated){_AFTER_PICK}")
+
+
+def option_asked(text: str, options: list[dict]) -> int | None:
+    """Which option of the open plan this message asks for, if that is all it says: "option 2", "yes, the second one", "cheapest please"."""
+    t = _norm(text)
+    if m := _NTH_RE.fullmatch(t):
+        n = _NTH[m["a"] or m["b"]]
+        return n if n <= len(options) else None
+    if m := _KIND_RE.fullmatch(t):
+        kind = {"c": "Cheapest", "q": "Quickest", "f": "Quickest", "b": "Best rated"}.get(m["k"][0]) or ("Cheapest" if "sast" in m["k"] else "Quickest")
+        return next((o["option"] for label in (kind, f"{kind} within the hour") for o in options if o["label"] == label), None)
+    return None
 
 
 def asks_to_cancel(text: str) -> bool:

@@ -72,6 +72,8 @@ def test_every_group_request_can_be_met_and_the_judge_agrees(make_user, task):
     good = judged(raw)
     assert good.success, (good.violations, good.failures)
 
+    assert not judged({**raw, "orders": [], "final_message": "Sorry, nothing fits."}).success      # giving up isn't an answer here
+
     # the same order with one thing wrong must not pass
     def spoil(**changes):
         return judged({**raw, "orders": [{**raw["orders"][0], **changes}]})
