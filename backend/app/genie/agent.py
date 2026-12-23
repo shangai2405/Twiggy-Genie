@@ -17,7 +17,6 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator
-from functools import lru_cache
 from typing import Any
 
 from openai import BadRequestError
@@ -30,14 +29,14 @@ from app.genie.llm import LLM, LLMUnavailable, Usage
 from app.genie.mcp_client import TwiggyMCP
 from app.genie.phrases import for_whom, language, say
 from app.genie.prompts import ASK_USER_TOOL, limits_note, render_system
-from app.models import ChatMessage, Conversation, Dish, Restaurant, User, utcnow
-from app.services import intent
+from app.models import ChatMessage, Conversation, Restaurant, User, utcnow
+from app.services import catalog, intent, wishes
 
 log = logging.getLogger("twiggy.genie")
 
 CART_MUTATING = {"add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart"}
 MAX_TOOL_TEXT = 6000
-PLAN_KEYS = ("plan_id", "options", "not_found", "people", "note", "kept_from")
+PLAN_KEYS = ("plan_id", "options", "not_found", "people", "note", "kept_from", "kept_diet")
 ACT_NOW = ("the request says enough and you found dishes that fit. Pick the best one that matches what they asked for, add it and "
            "call preview_order. The preview already lets the user say yes or change it.")
 
@@ -123,35 +122,18 @@ def _exceeded(preview: dict) -> list[dict]:
     return [c for c in preview.get("constraints", []) if c["status"] == "broken" and c["strength"] == "hard" and c["source"] != "profile"]
 
 
-# Foods people ask for that aren't on Twiggy at all, so "is it a food word?" can't be answered from the menu alone.
-_OTHER_FOODS = ("pizza burger pasta sushi momo sandwich shawarma taco fries soup coffee tea chai juice coke cola naan roti bread "
-                "chips popcorn pav vadapav poha maggi ramen waffle pancake croissant steak kebab").split()
-
-
 # Not an order for more food: a question about it, or taking something out. The LLM's answer stands.
 _NOT_ADDING_RE = re.compile(r"\?|\b(?:remove|delete|drop|cancel|without|no|not|don'?t|less|fewer|hata\w*|nikal\w*|mat|nahi+n?|do you have|is there|what|which|how|why)\b", re.I)
-_PARTS_RE = re.compile(r"[,;.&+\n]|\b(?:and|aur|plus|also|along with)\b", re.I)
 _INSTEAD_RE = re.compile(r"\b(?:instead|replace|swap|change|rather|actually|switch|forget|badal\w*|jagah|new order)\b", re.I)
 _SIZE_RE = re.compile(r"\s*\(.*?\)$")
 _MINE = {"me", "my", "mine", "myself", "mere", "mera", "meri", "mujhe", "i"}
 
 
-def named_wants(text: str, people: list[str]) -> list[dict]:
-    """The foods a message names, and for whom: "hakka noodles for Shyam and biryani for Raj". Only words from the menus count."""
-    if _NOT_ADDING_RE.search(text):
-        return []
-    wants, whose = [], None
-    first = {p.split()[0].lower(): p for p in people if p != "You"}
-    for part in _PARTS_RE.split(text):
-        read = intent.parse(part)
-        words = read.food_words
-        said = set(re.findall(r"\w+", part.lower()))
-        whose = next((first[w] for w in first if w in said), None) or ("me" if people and said & _MINE else None) or whose
-        food = [w for w in words if w not in first and re.search(rf"\b{re.escape(w[:-1] if w.endswith('s') and len(w) > 4 else w)}s?\b", _menu_words())]
-        if food:
-            count = min([c.value for c in read.get("quantity")] or [1])
-            wants.append({"dish": " ".join(food), "quantity": count, **({"for_person": whose} if whose else {})})
-    return wants
+def named_wants(text: str, people: list[str]) -> tuple[list[dict], bool]:
+    """(what a message wants and for whom, was every word understood?): "hakka noodles for Shyam", "nonveg for everyone except me"."""
+    read = wishes.read(text, people, catalog.food_words())
+    wants = [{k: w[k] for k in ("dish", "quantity", "for_person") if k in w} for w in read.wants]
+    return ([] if not read.complete and _NOT_ADDING_RE.search(text) else wants), read.complete
 
 
 def _has(cart: list[dict], dish: str) -> bool:
@@ -175,15 +157,6 @@ def whole_order(args: dict, text: str, cart: list[dict], people: list[str]) -> d
     return {**args, "keep_cart": True, "wants": [w for w in wants if not (w.get("dish") and _has(cart, w["dish"]))] or wants}
 
 
-@lru_cache(maxsize=1)
-def _menu_words() -> str:
-    with session_scope() as db:
-        words = " ".join([*db.scalars(select(Dish.name).distinct()), *db.scalars(select(Restaurant.cuisine).distinct()), *_OTHER_FOODS])
-    return re.sub(r"\(.*?\)|\bstreet\b", "", words.lower())    # "(Large)", "(Special)" and "Street Food" don't name a food
-
-
-
-
 def _plan_lead(plan: dict, option: dict, lang: str = "en") -> str:
     """What the user has to know about this option before saying yes."""
     out = []
@@ -197,6 +170,8 @@ def _plan_lead(plan: dict, option: dict, lang: str = "en") -> str:
             out.append(say(lang, "two", a=a, b=b, fee=option["extra_fee"]))
     if plan["not_found"]:
         out.append(say(lang, "missing", what="; ".join(plan["not_found"])))
+    if plan.get("kept_diet"):
+        out.append(say(lang, "kept_diet", who=", ".join(plan["kept_diet"])))
     return " ".join(out)
 
 
@@ -206,7 +181,7 @@ def _missing_food(named: list[str], preview: dict) -> list[str]:
         cuisine = db.get(Restaurant, preview["restaurant_id"]).cuisine
     have = " ".join([cuisine, preview["restaurant_name"], *(i["name"] for i in preview["items"])]).lower()
     stems = {w: w[:-1] if w.endswith("s") and len(w) > 4 else w for w in named}
-    foods = [w for w, stem in stems.items() if re.search(rf"\b{re.escape(stem)}s?\b", _menu_words())]
+    foods = [w for w, stem in stems.items() if re.search(rf"\b{re.escape(stem)}s?\b", catalog.food_words())]
     return foods if any(stems[w] not in have for w in foods) else []
 
 
@@ -503,14 +478,21 @@ class Genie:
                                  for i in cart.get("items", [])]
                 state["people"] = [p["name"] for p in cart.get("people", [])]
 
-            async def add_by_code(out: dict, reply: str):
-                """They named a dish, and the LLM would rather ask than add it (typically because the cart's restaurant doesn't have it).
-                Plan it by code: from the same restaurant if it can, from a second one if it can't. The preview asks them."""
+            async def add_by_code(out: dict, reply: str | None = None):
+                """What this message wants, planned by code: from the same restaurant if it can, from a second one if it can't. The preview asks.
+                Before the LLM (no `reply`) only if every word is understood and the group is known: "nonveg for everyone except me". After it, if
+                they named a dish and it would rather ask than add it, typically because the cart's restaurant doesn't have it."""
                 cart, people = state.get("cart") or [], state.get("people") or []
-                wants = [w for w in named_wants(text, people) if not _has(cart, w["dish"])]
-                if cart_changed or not wants or not (cart or len(wants) > 1) or not ("?" in reply or _EXPLAINS_RE.search(reply)):
+                wants, understood = named_wants(text, people)
+                theirs = {n: [x for x in cart if n in x["people"]] for n in people}
+                wants = [w for w in wants if not _has(theirs.get("You" if w["for_person"] == "me" else w["for_person"], []) if w.get("for_person") else cart, w["dish"])]
+                swap = bool(_INSTEAD_RE.search(text)) and any(w["dish"] not in (wishes.NONVEG, wishes.VEG) for w in wants)       # which dish goes?
+                if reply is None:
+                    if fresh or not cart or not understood or not wants or swap or any(not w.get("for_person") for w in wants):
+                        return
+                elif cart_changed or not wants or not (cart or len(wants) > 1) or not ("?" in reply or _EXPLAINS_RE.search(reply)):
                     return
-                args = {"wants": wants, **({"keep_cart": True} if cart and not _INSTEAD_RE.search(text) else {}), "user_request": " . ".join(state["request_texts"])[-1000:]}
+                args = {"wants": wants, **({"keep_cart": True} if cart and not swap else {}), "user_request": " . ".join(state["request_texts"])[-1000:]}
                 async for event in by_code("plan_order", args, out):
                     yield event
                 ok, data = out["result"]
@@ -574,6 +556,12 @@ class Genie:
             elif len(two) == 2 and policy.one_restaurant_only(text):
                 final_text, ui = _which_restaurant(two, lang)
                 state["choosing"] = stop = True
+            else:
+                out = {}
+                async for event in add_by_code(out):
+                    yield event
+                if out.get("text"):
+                    final_text, ui, stop = out["text"], out["ui"], True
 
             for _step in range(0 if stop else self.s.genie_max_steps):
                 try:

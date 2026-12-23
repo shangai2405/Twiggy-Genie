@@ -98,7 +98,7 @@ class PersonView(BaseModel):
 
 
 class PlanWantIn(BaseModel):
-    dish: str = Field("", max_length=80, description="A dish or cuisine by name, e.g. 'masala dosa'. Empty: any dish that suits the person")
+    dish: str = Field("", max_length=80, description="A dish or cuisine by name, e.g. 'masala dosa'; or 'non veg' or 'veg' for any dish of that kind. Empty: any dish that suits the person")
     quantity: int = 1
     for_person: str | None = Field(None, description="Name from `people`, 'me' for the user. Leave out for a dish everyone shares")
 
@@ -139,6 +139,7 @@ class PlanResult(BaseModel):
     extra_fee_per_restaurant: int = 0
     cart_filled: bool = Field(False, description="True if option 1 is now in the cart")
     kept_from: list[str] = Field(default_factory=list, description="With keep_cart: the restaurants whose dishes stay in the order")
+    kept_diet: list[str] = Field(default_factory=list, description="'Non-veg for everyone' doesn't include them: the user said earlier what they eat. Tell the user")
     note: str = ""
 
 

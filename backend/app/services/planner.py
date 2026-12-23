@@ -12,6 +12,7 @@ The agent's list of people is audited against the user's own words, like every o
 import itertools
 import re
 import secrets
+from collections import Counter
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -20,7 +21,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.models import Dish, OrderPlan, Restaurant, User
 from app.schemas import PersonView, PlanLine, PlanOption, PlanPersonIn, PlanResult, PlanWantIn, RestaurantRef
-from app.services import catalog, geo, intent, rules
+from app.services import catalog, geo, intent, rules, wishes
 from app.services.errors import DomainError
 from app.services.users import user_point
 
@@ -138,6 +139,30 @@ def people_view(row: OrderPlan, items: list) -> list[PersonView]:
 
 
 # ------------------------------------------------------------------ reading the people
+def _as_said(user: User, folks: list[dict], text: str) -> tuple[dict[str, tuple[str, int]], list[dict]]:
+    """({name: (veg_type they asked for, where in the text)}, who keeps their diet), from "nonveg for everyone except me". Sets the others' diets.
+    "Everyone" doesn't undo what was said about one person: Priya is still Jain. It does undo an earlier "everyone veg"."""
+    said = wishes.kinds(text, [p["name"] for p in folks], catalog.food_words()) if text and folks else {}
+    out, held = {}, []
+    for p in folks:
+        if not (heard := said.get("me" if p["you"] else p["name"])):
+            continue
+        kind, at, wide = heard[-1]
+        before = heard[-2] if len(heard) > 1 else ("", 0, False)
+        if kind == wishes.VEG:
+            p["diet"] = max(p["diet"], "veg", key=_STRICTNESS.get)
+            out[p["name"]] = ("veg", at)
+        elif p["you"] and user.diet != "nonveg":       # the account's own diet is only changed in the profile
+            continue
+        elif wide and (before[0] == wishes.VEG and not before[2]
+                       or _STRICTNESS[p["diet"]] > _STRICTNESS[user.diet] and (p["diet"], *before[::2]) != ("veg", wishes.VEG, True)):
+            held.append(p)
+        else:
+            p["diet"] = "nonveg"
+            out[p["name"]] = ("nonveg", at)
+    return out, held
+
+
 def _audit(user: User, people: list[PlanPersonIn], text: str) -> tuple[list[dict], list[str]]:
     parsed, notes, out = intent.parse(text), [], []
     each = min((int((m.group(1) or m.group(2)).replace(",", "")) for m in _EACH_RE.finditer(text or "")), default=0)     # "₹200 each"
@@ -164,6 +189,7 @@ def _audit(user: User, people: list[PlanPersonIn], text: str) -> tuple[list[dict
     names = [p["name"].lower() for p in out]
     if len(set(names)) < len(names):
         raise DomainError("DUPLICATE_PERSON", "Give each person a different name.")
+    _as_said(user, out, text)
     for c in parsed.constraints:       # nothing the user said may get lost on the way
         if c.kind == "avoid_allergen" and not any(c.value in p["allergens"] for p in out):
             notes.append(f"The user said “{c.span}” and you didn't say who that is, so it applies to everyone.")
@@ -221,6 +247,55 @@ def _together(old: list[dict], new: list[dict]) -> list[dict]:
     return list(out.values())
 
 
+def _meant(user: User, wants: list[PlanWantIn], held: list[dict]) -> list[PlanWantIn]:
+    """Non-veg "for everyone" isn't meant for those who keep their diet."""
+    names = {p["name"].lower() for p in held}
+    return [w for w in wants if catalog.kind_of(w.dish) != ("nonveg", []) or who_is(user, w.for_person or "") not in names]
+
+
+def meant(user: User, row: OrderPlan | None, wants: list[PlanWantIn], text: str) -> list[PlanWantIn]:
+    return _meant(user, wants, _as_said(user, [dict(p) for p in row.people], text)[1]) if row else wants
+
+
+Line = tuple[Dish | None, PlanWantIn, bool]       # (the dish in the cart, or None for a new wish; what is wanted; picked by us)
+
+
+def _what_they_said(user: User, lines: list[Line], folks: list[dict], said: dict[str, tuple[str, int]], text: str, kitchens: list[Restaurant]) -> list[Line]:
+    """Whoever asked for non-veg gets non-veg: a veg dish from before makes way, whoever chose it, and "something" means something non-veg.
+    A dish they named after saying so stays. An LLM tends to keep the old dishes, or to note only that they *may* eat meat."""
+    text = text.lower()
+
+    def last_said(words: list[str]) -> int:
+        return max(map(text.rfind, words), default=-1)
+
+    def still(dish: Dish | None, want: PlanWantIn, ours: bool, kind: str, at: int) -> PlanWantIn | None:
+        """This line, for someone who asked for `kind` at that point in the text. None if it's out of date."""
+        if dish:
+            return want if dish.veg_type == kind or not ours and last_said(catalog.tokens(_SIZE_RE.sub("", dish.name))) > at else None
+        asked, words = catalog.kind_of(want.dish)
+        if not words or asked == kind or last_said(words) > at:
+            return want if words or asked == kind else None
+        if not any(d.veg_type == kind and catalog.covers(words, d, r) for r in kitchens for d in r.dishes):
+            return None                                                    # dal makhani, and since then they asked for non-veg
+        return want.model_copy(update={"dish": f"{wishes.NONVEG} {want.dish}"}) if kind == "nonveg" else want        # biryani
+    out: list[Line] = []
+    for dish, want, ours in lines:
+        eaters = [p["name"] for p in folks if not want.for_person or p["name"].lower() == who_is(user, want.for_person)]
+        each, rest = divmod(want.quantity, len(eaters) or 1)
+        if not set(eaters) & set(said) or not each or rest:                # nobody's change of mind, or a side dish they all share
+            out.append((dish, want, ours))
+            continue
+        for name in eaters:
+            mine = want.model_copy(update={"for_person": name, "quantity": each})
+            if mine := still(dish, mine, ours, *said[name]) if name in said else mine:
+                out.append((dish, mine, ours))
+    has = {w.for_person for d, w, _ in out if d and w.for_person in said and d.veg_type == said[w.for_person][0]}
+    out = [(d, w, o) for d, w, o in out if d or w.for_person not in has or catalog.kind_of(w.dish)[1]]       # "veg for me": there is dal makhani already
+    served = {w.for_person for _, w, _ in out}
+    return out + [(None, PlanWantIn(dish=wishes.NONVEG if kind == "nonveg" else wishes.VEG, for_person=name), False)
+                  for name, (kind, _) in said.items() if name not in served]
+
+
 def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPersonIn], user_request: str,
          max_total: int | None = None, max_eta: int | None = None, max_item_price: int | None = None,
          keep: list[tuple[Dish, int, str | None, bool]] | None = None, order: OrderPlan | None = None) -> PlanResult:
@@ -245,10 +320,24 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
             raise DomainError("PERSON_NOT_FOUND", f"'{name}' isn't in people. Add them there with their diet and allergies.")
         return [lookup[key]]
 
+    kitchens = [r for r in db.scalars(select(Restaurant).where(Restaurant.city == user.city).options(selectinload(Restaurant.dishes)))
+                if catalog.can_take_orders(r)[0]]
+    wants = [w for w in wants if 1 <= w.quantity <= s.max_item_quantity]
+    said, held = _as_said(user, folks, user_request)
+    wants, meat = _meant(user, wants, held), set()
+    if said:
+        lines = [*((d, PlanWantIn(dish=d.name, quantity=q, for_person=name), ours) for d, q, name, ours in keep or []), *((None, w, False) for w in wants)]
+        lines = _what_they_said(user, lines, folks, said, user_request, kitchens)
+        keep = [(d, w.quantity, w.for_person, ours) for d, w, ours in lines if d]
+        wants = [w for d, w, _ in lines if not d]
+    elif not held and catalog.kind_of(user_request)[0] == "nonveg":       # "two of us eat non veg": the agent knows who, but not that they mean the dish
+        meat = {who_is(user, p.name) for p in people if p.diet == "nonveg"}
+        wants = [w.model_copy(update={"dish": wishes.NONVEG}) if not w.dish.strip() and w.for_person and who_is(user, w.for_person) in meat else w for w in wants]
     fixed = [(PlanWantIn(dish=d.name, quantity=q, for_person=name), who(name)) for d, q, name, _ in keep or []]
-    todo = fixed + [(w, who(w.for_person)) for w in wants if 1 <= w.quantity <= s.max_item_quantity]
+    todo = fixed + [(w, who(w.for_person)) for w in wants]
     named = {p["name"] for w, ps in todo if w.for_person for p in ps}
-    todo += [(PlanWantIn(dish="", for_person=p["name"]), [p]) for p in folks if p["name"] not in named and not any(not w.for_person for w, _ in todo)]
+    todo += [(PlanWantIn(dish=wishes.NONVEG if p["name"].lower() in meat else "", for_person=p["name"]), [p])
+             for p in folks if p["name"] not in named and not any(not w.for_person for w, _ in todo)]
     if not todo and people:
         todo = [(PlanWantIn(dish=""), [owner])]
     if not todo:
@@ -256,23 +345,22 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     if len(todo) > 12:
         raise DomainError("TOO_MANY_ITEMS", "Plan at most 12 dishes at a time.")
 
-    kitchens = [r for r in db.scalars(select(Restaurant).where(Restaurant.city == user.city).options(selectinload(Restaurant.dishes)))
-                if catalog.can_take_orders(r)[0]]
     menu: dict[tuple[int, str], list[Dish]] = {}       # (want, restaurant) -> dishes there that fit, best rated first
     exact: dict[int, set[str]] = {}                    # want -> dishes with just that name: "masala dosa" isn't Mysore Masala Dosa
     sweet = bool(_SWEET_RE.search(user_request or ""))
     missing: list[str] = []
-    ours = {n for n, (w, _) in enumerate(todo) if not w.dish.strip()} | {n for n, k in enumerate(keep or []) if k[3]}      # nobody named these
+    unnamed = {n for n, (w, _) in enumerate(todo) if n >= len(fixed) and not catalog.kind_of(w.dish)[1]}       # "something", "non veg"
+    ours = unnamed | {n for n, k in enumerate(keep or []) if k[3]}      # nobody named these
     for n, (d, *_) in enumerate(keep or []):
         menu[n, d.restaurant_id] = [d]
     for n, (w, eaters) in list(enumerate(todo))[len(fixed):]:
-        tokens, reasons, seen = catalog.tokens(w.dish), {}, False
+        (kind, tokens), reasons, seen = catalog.kind_of(w.dish), {}, False
         budgets = [p["max_price"] for p in eaters if w.for_person and p["max_price"]]
         cap = min([b // w.quantity for b in budgets] + [x for x in (max_item_price,) if x], default=None)
         for r in kitchens:
             if not tokens and r.cuisine == "Desserts" and not sweet:       # "order for 3" means a meal
                 continue
-            named_here = [d for d in r.dishes if not tokens or catalog.covers(tokens, d, r)]
+            named_here = [d for d in r.dishes if (not kind or d.veg_type == kind) and (not tokens or catalog.covers(tokens, d, r))]
             seen |= bool(named_here)
             safe = []
             for d in named_here:
@@ -287,7 +375,7 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
                 reasons[f"over ₹{cap}"] = reasons.get(f"over ₹{cap}", 0) + 1
         if not any(k[0] == n for k in menu):
             why = max(reasons, key=reasons.get) if reasons else "not on any menu here" if not seen else "not available"
-            missing.append(f"{w.dish or 'something suitable'}{f' for {w.for_person}' if w.for_person and folks else ''} ({why})")
+            missing.append(f"{_called(w)}{f' for {w.for_person}' if w.for_person and folks else ''} ({why})")
     doable = [n for n in range(len(todo)) if any(k[0] == n for k in menu)]
     if not doable:
         return PlanResult(options=[], not_found=missing, people=[_person_out(p) for p in folks], extra_fee_per_restaurant=s.extra_restaurant_fee,
@@ -299,7 +387,7 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     if len(most) < len(doable):        # dishes from three kinds of kitchens: plan what two restaurants can do, and say what is left out
         for n in doable:
             if n not in most:
-                missing.append(f"{todo[n][0].dish or 'something suitable'}{f' for {todo[n][0].for_person}' if todo[n][0].for_person and folks else ''} (would need a third restaurant)")
+                missing.append(f"{_called(todo[n][0])}{f' for {todo[n][0].for_person}' if todo[n][0].for_person and folks else ''} (would need a third restaurant)")
         doable = most
 
     def option(after: dict[str, int], prefer, vary: bool, by_name: bool) -> PlanOption | None:
@@ -308,12 +396,12 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
                               and not (by_name and exact.get(n) and d.id not in exact[n])), key=lambda d: prefer(d, after)) for n in doable}
         if not all(choices.values()):
             return None
-        chosen, taken = {}, set()
+        chosen, taken = {}, Counter()
         for n in sorted(doable, key=lambda n: len({d.name for d in choices[n]})):      # the pickiest first, so others can work around them
-            here, w = choices[n], todo[n][0]
-            fresh = [d for d in here if vary and _SIZE_RE.sub("", d.name) not in taken]       # "something for each": not the same dish three times
-            dish = (fresh or here)[0] if not w.dish.strip() else here[0]
-            taken.add(_SIZE_RE.sub("", dish.name))
+            here = choices[n]
+            # "something for each": not the same dish three times, and if there are too few, as evenly as possible
+            dish = min(here, key=lambda d: taken[_SIZE_RE.sub("", d.name)]) if vary and n in unnamed else here[0]
+            taken[_SIZE_RE.sub("", dish.name)] += 1
             chosen[n] = dish
         picks = [(todo[n][0], chosen[n]) for n in doable]
         used = list({d.restaurant_id: by_id[d.restaurant_id] for _, d in picks}.values())      # in the order the dishes were asked for
@@ -362,7 +450,7 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
             best.option, best.label = len(options) + 1, label
             options.append(best)
     asked = "Cheapest" if _CHEAP_RE.search(user_request or "") else "Quickest" if _FAST_RE.search(user_request or "") else None
-    left_to_us = not keep and any(not todo[n][0].dish.strip() for n in doable)
+    left_to_us = not keep and bool(unnamed & set(doable))
     first = asked or ("Best rated" if left_to_us else "Cheapest")
     if not asked and (soon := [o for o in found if o.eta_minutes <= SOON]):             # nobody wants the cheapest dinner in two hours, unless they say so
         slower = min(found, key=ways[first]).eta_minutes > SOON
@@ -375,6 +463,8 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
         notes.append("These dishes exist, but not together within the user's limits. Tell them, and offer to drop or change something.")
     if missing:
         notes.append("Not everything could be found (see not_found). Tell the user before they confirm.")
+    if held:
+        notes.append("Non-veg for everyone doesn't include those in kept_diet: the user said earlier what they eat. Tell them.")
     now = _now()
     row = OrderPlan(id="pln_" + secrets.token_urlsafe(9), user_id=user.id, people=folks, options=[o.model_dump() for o in options], assigned={},
                     request_text=(user_request or "")[:1000], created_at=now, expires_at=now + timedelta(seconds=s.intent_ttl_seconds))
@@ -382,7 +472,13 @@ def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPers
     db.flush()
     return PlanResult(plan_id=row.id, options=options, not_found=missing, people=[_person_out(p) for p in folks],
                       extra_fee_per_restaurant=s.extra_restaurant_fee, note=" ".join(notes),
-                      kept_from=list(dict.fromkeys(d.restaurant.name for d, *_ in keep or [])))
+                      kept_from=list(dict.fromkeys(d.restaurant.name for d, *_ in keep or [])),
+                      kept_diet=[f"{p['name']} ({_person_out(p)['limits'][0]})" for p in held])
+
+
+def _called(w: PlanWantIn) -> str:
+    kind, words = catalog.kind_of(w.dish)
+    return w.dish if words else {"nonveg": "a non-veg dish", "veg": "a veg dish"}.get(kind, "something suitable")
 
 
 def _person_out(p: dict) -> dict:

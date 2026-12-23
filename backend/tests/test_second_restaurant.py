@@ -126,7 +126,7 @@ def test_reading_which_dish_is_for_whom():
         "shyam ke liye hakka noodles aur mere liye gulab jamun": [("hakka noodles", 1, "Shyam"), ("gulab jamun", 1, "me")],
         "remove the noodles": [], "do you have hakka noodles": [], "is it spicy?": [], "looks good": [], "no noodles please": [],
     }.items():
-        assert [(w["dish"], w["quantity"], w.get("for_person")) for w in named_wants(text, people)] == wants, text
+        assert [(w["dish"], w["quantity"], w.get("for_person")) for w in named_wants(text, people)[0]] == wants, text
     dosa = [{"name": "Masala Dosa (Large)", "people": []}]
     new = {"wants": [{"dish": "hakka noodles"}]}
     assert whole_order(new, "and hakka noodles", dosa, [])["keep_cart"] is True

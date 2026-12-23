@@ -3,11 +3,13 @@ location), so unsafe dishes are hidden by default and every result carries
 an ETA to that user's address."""
 import re
 from collections import Counter
+from functools import lru_cache
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
+from app.db import session_scope
 from app.models import Dish, Restaurant, User
 from app.schemas import DishOut, MenuResult, RestaurantSummary, SearchResult
 from app.services import geo, ledger, rules
@@ -20,7 +22,10 @@ _STOPWORDS = {
     "meal", "nice", "good", "best", "tasty", "am", "is", "my", "item", "items", "two", "one", "free", "rs", "inr",
     # words agents put in the query that no dish is named after; they'd turn a plain search into "nothing found"
     "breakfast", "lunch", "dinner", "snack", "snacks", "supper", "vegetarian", "jain", "vegan", "dairy", "gluten", "light", "spicy",
+    "any", "option", "options", "thing", "things", "stuff", "kind",
 }
+_NONVEG_RE = re.compile(r"\bnon[\s-]*veg(?:etarians?|gies?)?\b|\bmeats?\b", re.I)
+_VEG_RE = re.compile(r"\b(?:pure\s+)?veg(?:etarian|gie)?\b", re.I)
 
 
 def tokens(text: str | None) -> list[str]:
@@ -32,6 +37,30 @@ def tokens(text: str | None) -> list[str]:
             t = t[:-1]  # biryanis -> biryani, curries -> currie (still a prefix match)
         out.append(t)
     return out
+
+
+# Foods people ask for that aren't on Twiggy at all, so "is it a food word?" can't be answered from the menu alone.
+_OTHER_FOODS = ("pizza burger pasta sushi momo sandwich shawarma taco fries soup coffee tea chai juice coke cola naan roti bread "
+                "chips popcorn pav vadapav poha maggi ramen waffle pancake croissant steak kebab").split()
+
+
+@lru_cache(maxsize=1)
+def food_words() -> str:
+    """Every word that names a food, on a menu here or not."""
+    with session_scope() as db:
+        words = " ".join([*db.scalars(select(Dish.name).distinct()), *db.scalars(select(Restaurant.cuisine).distinct()), *_OTHER_FOODS])
+    return re.sub(r"\(.*?\)|\bstreet\b", "", words.lower())    # "(Large)", "(Special)" and "Street Food" don't name a food
+
+
+def kind_of(text: str | None) -> tuple[str | None, list[str]]:
+    """(kind of food, words of its name). "Non veg" is a kind, and nothing on a menu is called that: searching for it found Veg Manchurian.
+    "non veg biryani" -> nonveg, [biryani]; "any veg dish" -> veg, []; but "veg biryani" is a name."""
+    text = text or ""
+    if (rest := _NONVEG_RE.sub(" ", text)) != text:
+        return "nonveg", tokens(rest)
+    if (rest := _VEG_RE.sub(" ", text)) != text and not tokens(rest):
+        return "veg", []
+    return None, tokens(text)
 
 
 def _score(tokens: list[str], dish: Dish, rest: Restaurant) -> int:
@@ -148,7 +177,7 @@ def search(
     words = [c for c in ledger.in_force(db, user) if c.strength == "hard"]
     max_price = _tighter(max_price, ledger.lowest(words, "max_total", "max_item_price"))
     max_eta_minutes = _tighter(max_eta_minutes, ledger.lowest(words, "max_eta"))
-    query_words = tokens(query)
+    kind, query_words = kind_of(query)
     ulat, ulng = user_point(user)
     s = get_settings()
 
@@ -167,6 +196,8 @@ def search(
         open_ok, _ = can_take_orders(rest)
         matches: list[tuple[int, DishOut]] = []
         for dish in rest.dishes:
+            if kind and dish.veg_type != kind:
+                continue
             score = _score(query_words, dish, rest)
             if score <= 0:
                 continue  # not what the user asked for; not counted as "excluded"
@@ -236,7 +267,7 @@ def search(
             # No dish/cuisine/restaurant name contains any query word (e.g. "light healthy salad").
             # Relax ONLY the free-text query; every safety and user filter stays applied.
             relaxed = search(
-                db, user, query=None, cuisine=cuisine, veg_only=veg_only, max_price=max_price,
+                db, user, query={"nonveg": "non veg", "veg": "veg"}.get(kind), cuisine=cuisine, veg_only=veg_only, max_price=max_price,
                 min_rating=min_rating, max_eta_minutes=max_eta_minutes, min_spice=min_spice,
                 max_spice=max_spice, exclude_allergens=exclude_allergens, include_unsafe=include_unsafe,
                 include_closed=include_closed, sort=sort, limit=limit,

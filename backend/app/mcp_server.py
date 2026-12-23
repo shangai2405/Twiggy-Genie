@@ -162,7 +162,7 @@ async def declare_intent(
 # read_only: storing the caller's own words for 30 minutes changes nothing the user can see or pay for.
 @mcp.tool(annotations=READ_ONLY)
 async def search_restaurants(
-    query: Annotated[str | None, Field(description="Dish/cuisine keywords, e.g. 'paneer biryani', 'dosa', 'dessert'")] = None,
+    query: Annotated[str | None, Field(description="Dish/cuisine keywords, e.g. 'paneer biryani', 'dosa', 'dessert', or 'non veg' for any dish with meat or fish")] = None,
     cuisine: Annotated[str | None, Field(description="Exact cuisine: South Indian, North Indian, Chinese, Street Food, Healthy, Seafood, Biryani, Desserts")] = None,
     veg_only: Annotated[bool, Field(description="Only pure-veg dishes (diet rules from the profile always apply anyway)")] = False,
     max_price: Annotated[int | None, Field(ge=0, description="Max price of a single dish in rupees")] = None,
@@ -227,7 +227,7 @@ async def plan_order(
         group = planner.group(db, u) if keep_cart else None
         return planner.plan(db, u, wants, people, user_request or "", ledger.lowest(words, "max_total"), ledger.lowest(words, "max_eta"),
                             None if people or group else ledger.lowest(words, "max_item_price"),
-                            keep=cart_svc.kept(db, u, wants, instead_of) if keep_cart else None, order=group)
+                            keep=cart_svc.kept(db, u, planner.meant(u, group, wants, user_request or ""), instead_of) if keep_cart else None, order=group)
     return await _as_user(run)
 
 

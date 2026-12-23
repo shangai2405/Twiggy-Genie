@@ -166,6 +166,7 @@ The LLM only says who wants what. The rest is code (`services/planner.py`):
 2. **One restaurant if possible.** Only when no single one can do it are two combined, for ₹40 extra, with one rider doing both pickups. The fee is a line of its own in the options, cart, preview and order.
    This also happens halfway through an order: "for Shyam hakka noodles", and the restaurant in the cart has none. Genie adds them from a second one by itself, says what that costs, and asks "Shall I order from both?". If the LLM would rather ask the user what to do, code does it instead.
    "No, only one" gets a clear choice: what each of the two has, or both.
+   **"Nonveg for everyone except me"** changes who gets what in one go. Code reads such messages itself (`services/wishes.py`), typos and Hinglish included ("evryone excep tme", "baaki sabko non veg"), and acts on them without the LLM if it understood every word. "Everyone" doesn't undo what was said about one person: Priya is still Jain, and Genie says so.
 3. **Up to three options:** cheapest, quickest and best rated, and only the ones that really differ. The first one arrives within the hour if anything can.
 4. **The first option goes into the cart and is previewed.** "Option 2" switches, "yes" orders.
 
@@ -307,7 +308,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 217 tests, SQLite
+cd backend && pytest -q                                   # 293 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -321,6 +322,7 @@ The suite covers:
 - the intent ledger: an agent that forgets a limit, passes a looser one, retries without the user's words, or tries to override an allergen
 - group orders and two-restaurant orders: who may eat what, limits per person, the extra fare, "cheapest" compared with every pair of kitchens in the city, and changing the cart afterwards
 - a second restaurant without being told, every answer to "Shall I order from both?", what stays in the cart, and a timeline per restaurant
+- who wants what: 25 ways to say "non-veg for everyone except me", 28 messages it must not act on, and the arguments the live model sent for it
 - several orders on their way: tracking, one live connection for all, and what Genie says about them
 - voice: what is sent, the next model taking over, silence and failure told apart, and no model asked about silence, noise, hum or clicks
 - the model's own thoughts kept out of the chat
