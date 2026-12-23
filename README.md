@@ -198,7 +198,7 @@ Full transcripts go to `evals/results/latest.json`. `--rescore FILE` judges an o
 <!-- EVAL_RESULTS_START -->
 _Baseline from before the intent ledger and the unneeded-question fix. Run the command above with `--update-readme` to replace it with a current run._
 
-**Run:** 2026-12-23 10:22 UTC · model `gemini-3.8-flash` · 25 intents · base `https://twiggy-genie-fkgg.onrender.com`
+**Run:** 2026-12-23 10:22 UTC · commit `0b493e0` · model `gemini-3.8-flash` · 25 intents · base `https://twiggy-genie-fkgg.onrender.com`
 
 | Metric | Value |
 |---|---|

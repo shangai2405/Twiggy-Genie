@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, getToken, setToken, streamSSE, type Cart, type GenieEvent, type Order, type Preview, type Profile } from "./api";
+import { api, ApiError, getToken, setToken, streamSSE, type Cart, type GenieEvent, type Order, type Preview, type Profile } from "./api";
 import AuthScreen from "./components/AuthScreen";
 import CartPanel from "./components/CartPanel";
 import Chat, { type ChatItem } from "./components/Chat";
@@ -15,6 +15,8 @@ const STATUS_TEXT: Record<string, string> = {
   DELIVERED: "🎉 Delivered. Enjoy your meal!",
   CANCELLED: "❌ Order cancelled",
 };
+// e.g. the server restarted for a deploy while Genie was answering
+const CUT_OFF = "The connection dropped before Genie finished, so please send that again. If you were confirming an order, check first whether it shows as placed.";
 
 export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -46,8 +48,7 @@ export default function App() {
       const active = orders.orders.find((o) => !FINAL.includes(o.status));
       if (active) setOrder(active);
     } catch {
-      setToken(null);
-      setProfile(null);
+      setProfile(null);   // api() already forgets the token on a 401; anything else may work after a refresh
     } finally {
       setLoading(false);
     }
@@ -85,6 +86,7 @@ export default function App() {
         copy[idx] = fn(copy[idx] as Extract<ChatItem, { kind: "trace" }>);
         return copy;
       });
+    let finished = false;
     try {
       await streamSSE("/api/genie/chat", { method: "POST", body: JSON.stringify({ message: text, conversation_id: conversationId.current }) }, (e: GenieEvent) => {
         switch (e.type) {
@@ -118,19 +120,35 @@ export default function App() {
             if (speakOn) speak(stripMarkdown(e.text));
             break;
           case "done":
+            finished = true;
             updateTrace((t) => ({ ...t, stats: e.stats }));
             break;
           case "error":
+            finished = true;
             push({ kind: "error", text: e.message });
             break;
         }
       });
+      if (!finished) throw new TypeError("stream ended early");
     } catch (err: any) {
-      push({ kind: "error", text: err.message || "Connection problem" });
+      push({ kind: "error", text: err instanceof ApiError ? err.message : CUT_OFF });
+      if (!(err instanceof ApiError)) refresh();   // a cut-off "yes" may still have placed the order
     } finally {
       // drop an empty trace (pure yes/no turns that used no tools)
       setItems((xs) => xs.filter((x) => !(x.kind === "trace" && x.steps.length === 0)));
       setBusy(false);
+    }
+  }
+
+  async function refresh() {
+    try {
+      const [c, o] = await Promise.all([api<Cart>("/api/cart"), api<{ orders: Order[] }>("/api/orders")]);
+      setCart(c);
+      if (c.is_empty) setPreview(null);
+      const active = o.orders.find((x) => !FINAL.includes(x.status));
+      if (active) setOrder(active);
+    } catch {
+      /* still offline: the message above says what to do */
     }
   }
 

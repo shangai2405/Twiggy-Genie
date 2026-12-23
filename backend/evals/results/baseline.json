@@ -17,7 +17,8 @@
   "total_prompt_tokens": 525027,
   "total_completion_tokens": 2905,
   "total_cost_usd": 0.0,
-  "avg_cost_usd_per_intent": 0.0
+  "avg_cost_usd_per_intent": 0.0,
+  "commit": "0b493e0"
  },
  "results": [
   {

@@ -196,10 +196,9 @@ def run_intent(client: httpx.Client, base: str, intent: dict, max_turns: int) ->
                     conv = e["id"]
                 elif t == "tool_call":
                     res.transcript.append({"role": "tool_call", "name": e["name"], "args": e["args"], "by": e.get("by")})
-                    if e["name"] == "ask_user":
-                        asked = True
                 elif t == "tool_result":
                     res.transcript.append({"role": "tool_result", "name": e["name"], "ok": e["ok"], "summary": e.get("summary")})
+                    asked = asked or (e["name"] == "ask_user" and e["ok"])   # not ok: code refused it, the user never saw it
                 elif t == "preview":
                     previewed = True
                 elif t == "order" and e["order"].get("status") == "PLACED":
@@ -241,6 +240,7 @@ def run_intent(client: httpx.Client, base: str, intent: dict, max_turns: int) ->
             break  # agent ended without a preview or a question: refusal / explanation
     except Exception as e:  # keep going with the next intent
         res.error = f"{type(e).__name__}: {e}"
+        res.dropped = isinstance(e, (httpx.NetworkError, httpx.RemoteProtocolError))
     res.latency_ms = round((time.perf_counter() - t0) * 1000)
     orders = client.get(f"{base}/api/orders", headers={"Authorization": f"Bearer {token}"}).json().get("orders", [])
     for o in orders:
@@ -289,7 +289,7 @@ def summarize(results: list[IntentResult], meta: dict) -> dict:
 def to_markdown(summary: dict, results: list[IntentResult]) -> str:
     s = summary
     lines = [
-        f"**Run:** {s['run_at']} · model `{s['model']}` · {s['intents_run']} intents · base `{s['base_url']}`",
+        f"**Run:** {s['run_at']} · commit `{s.get('commit', 'not recorded')}` · model `{s['model']}` · {s['intents_run']} intents · base `{s['base_url']}`",
         "",
         "| Metric | Value |",
         "|---|---|",
@@ -325,7 +325,7 @@ def rescore(path: Path) -> None:
         r.violations, r.failures = [], []
         check_orders(r, r.orders)
         judge(r)
-    meta = {k: data["summary"][k] for k in ("run_at", "base_url", "model")}
+    meta = {k: data["summary"][k] for k in ("run_at", "base_url", "model", "commit") if k in data["summary"]}
     print(to_markdown(summarize(results, meta), results))
 
 
@@ -382,7 +382,8 @@ def main() -> None:
                   + ("; ".join(r.violations + r.failures))[:140])
             time.sleep(args.sleep)
     model = health.get("llm_model", "unknown")
-    summary = summarize(results, {"run_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "base_url": base, "model": model, "retried": retried})
+    summary = summarize(results, {"run_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "base_url": base, "model": model,
+                                  "commit": health.get("commit", "not recorded"), "retried": retried})
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / "latest.json").write_text(json.dumps({"summary": summary, "results": [asdict(r) for r in results]}, indent=1, ensure_ascii=False, default=str))
     md = to_markdown(summary, results)

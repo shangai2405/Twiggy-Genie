@@ -282,7 +282,7 @@ def health():
     from app.genie.llm import model_list, models_status
 
     models = model_list(s.llm_model, s.llm_fallback_models)
-    return {"ok": True, "service": "twiggy", "mcp": "/mcp", "llm_model": models[0] if models else s.llm_model,
+    return {"ok": True, "service": "twiggy", "commit": s.render_git_commit[:7] or "local", "mcp": "/mcp", "llm_model": models[0] if models else s.llm_model,
             "llm_fallback_models": models[1:], "llm_configured": bool(s.llm_api_key),
             "llm_models_status": models_status(models)}
 

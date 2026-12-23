@@ -105,12 +105,12 @@ def main() -> None:
     ap.add_argument("--base-url", default="http://localhost:8000")
     base = ap.parse_args().base_url.rstrip("/")
     with httpx.Client(timeout=60) as client:
-        wait_until_awake(client, base)
+        health = wait_until_awake(client, base)
     results = asyncio.run(check(base))
     for label, ok, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {label}" + ("" if ok else f"\n      got: {detail}"))
     failed = sum(not ok for _, ok, _ in results)
-    print(f"\n{len(results) - failed}/{len(results)} checks passed on {base}/mcp")
+    print(f"\n{len(results) - failed}/{len(results)} checks passed on {base}/mcp (commit {health.get('commit', 'not recorded')})")
     sys.exit(1 if failed else 0)
 
 

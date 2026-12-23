@@ -78,28 +78,30 @@ export class ApiError extends Error {
   }
 }
 
+async function toApiError(res: Response): Promise<ApiError> {
+  let code = String(res.status);
+  let message = res.status >= 500 ? "Twiggy is restarting. Please try again in a minute." : res.statusText;
+  try {
+    const body = await res.json();
+    if (body.error) ({ code, message } = body.error);
+    else if (typeof body.detail === "string") message = body.detail;
+    else if (Array.isArray(body.detail))
+      message = body.detail
+        .map((d: { loc?: string[]; msg?: string }) => `${(d.loc || []).slice(-1)[0] ?? "field"}: ${(d.msg || "").split(":")[0]}`)
+        .join("; ");
+  } catch {
+    /* not json, e.g. the host's own error page */
+  }
+  if (res.status === 401) setToken(null);
+  return new ApiError(res.status, code, message);
+}
+
 export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts.headers as Record<string, string>) } });
-  if (!res.ok) {
-    let code = String(res.status);
-    let message = res.statusText;
-    try {
-      const body = await res.json();
-      if (body.error) ({ code, message } = body.error);
-      else if (typeof body.detail === "string") message = body.detail;
-      else if (Array.isArray(body.detail))
-        message = body.detail
-          .map((d: { loc?: string[]; msg?: string }) => `${(d.loc || []).slice(-1)[0] ?? "field"}: ${(d.msg || "").split(":")[0]}`)
-          .join("; ");
-    } catch {
-      /* not json */
-    }
-    if (res.status === 401) setToken(null);
-    throw new ApiError(res.status, code, message);
-  }
+  if (!res.ok) throw await toApiError(res);
   return res.json() as Promise<T>;
 }
 
@@ -116,7 +118,7 @@ export async function streamSSE(
     signal,
     headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
   });
-  if (!res.ok || !res.body) throw new ApiError(res.status, String(res.status), await res.text());
+  if (!res.ok || !res.body) throw await toApiError(res);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
