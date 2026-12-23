@@ -66,6 +66,20 @@ def _covers(words: list[str], hit: dict) -> bool:
     return all((w[:-1] if w.endswith("s") and len(w) > 4 else w) in name for w in words)
 
 
+CLAIMS_ACTION_RE = re.compile(r"\b(?:order preview|preview of your order|i(?:['’]ve| have) (?:gone ahead|added|put|placed|ordered|prepared|set up))\b", re.I)
+HINDI_SCRIPT_RE = re.compile(r"[\u0900-\u097F]")
+
+
+def reply_problem(user_text: str, reply: str, acted: bool) -> str | None:
+    """Things a closing reply must not do, as an instruction to the LLM. `acted`: the cart changed in this turn."""
+    if CLAIMS_ACTION_RE.search(reply) and not acted:
+        return ("You wrote that you added or previewed something, but no tool did that in this turn. Call add_to_cart and preview_order now, "
+                "or reply without claiming it.")
+    if HINDI_SCRIPT_RE.search(reply) and not HINDI_SCRIPT_RE.search(user_text):
+        return "The user didn't write in Hindi script. Say the same in the language and script of their message."
+    return None
+
+
 def should_act(text: str, parsed: ParsedIntent, hits: list[dict]) -> bool:
     """True when a question would only slow the user down: the request says enough, and a safe match was found.
 

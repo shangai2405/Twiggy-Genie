@@ -87,13 +87,17 @@ Genie adds one more layer: its LLM never sees `place_order` at all. When the use
 
 **Built for precision.** An amount counts only next to a limit word, a time only with a unit, an ingredient only next to a negation or an allergy word. Accuracy on labelled requests written for this project, not collected from real users (`evals/data/utterances.jsonl`):
 
-| Set | When it was scored | Precision | Recall |
+| Set | When it was scored | Right / reported | Found / present |
 |---|---|---|---|
 | Held-out 1 (61 requests) | once, before any fix | 56/56 | 56/57 |
-| Stress (64) | adversarial, before fixes | 22/38 | 22/43 |
+| Stress (64) | written to break it, before fixes | 22/38 | 22/43 |
 | Held-out 2 (50) | once, after the stress fixes | 46/48 | 46/53 |
+| Held-out 3 (43) | once, after those fixes | 40/41 | 40/53 |
+| Held-out 4 (42) | once, after those fixes | 34/34 | 34/45 |
 
-The first set was too easy, which the stress set showed. Held-out 2 is the best estimate. All sets score 100% now, which means little because the parser has seen them.
+The more natural the phrasing, the more it misses: "two hundred rupees is all I've got", "gluten is a no-go". The last two sets are the best estimate for new users: **what it reports is almost always right (74 of 75), and it finds about three limits in four (74 of 98)**. All sets score 100% now, which means little because the parser has seen them. (One label in set 3 was wrong and was corrected: "no mushrooms" can't be checked, since no dish on the menu has any.)
+
+`evals/careless_agent.py` turns that into orders. An agent that ignores every limit broke something the user said in 201 of 400 orders; passing the user's message along once cut that to 55, and refused no order that was fine. Every one of the 55 is a limit the parser missed. In Genie the LLM reads the message too and adds what it finds, so the two cover for each other.
 
 **What it can't do.** An agent that never passes the user's words isn't caught, and one that passes invented words is believed. The parser misses unusual phrasings. It's one more independent check, not a replacement for the others.
 
@@ -133,6 +137,7 @@ user msg ─► pending preview?──yes + "affirm" ─► ack needed & not ask
                               ─► LLM loop (≤8 steps) with MCP tools minus place_order and the ledger controls, plus ask_user
                               ├ cart-mutating tool ─► invalidate pending preview, push cart to UI
                               ├ cancel_order without "cancel" in this message ─► refused
+                              ├ out of steps ─► cart filled: preview it (code); otherwise one last call without tools
                               ├ ask_user ─► refused if the request says enough; otherwise one question max ─► stop
                               ├ preview_order refused with CONSTRAINT_MISMATCH
                               │    ├ limit from this message ─► back to the LLM, pick something that fits
@@ -157,11 +162,18 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
 
 ## 11. Eval and test failures found during the build, and what changed (walkthrough Q3)
 
-**Agent quality, from the 25-intent baseline (23 Dec, `evals/results/baseline.json`):**
+**Agent quality, from two live runs of the 25 intents on 23 Dec (the first is `evals/results/baseline.json`):**
 
 - **Genie asked questions it didn't need to.** The baseline scored 24/25, which hid this: the judge counted any question as fine. Reading the transcripts showed "jain food, gluten free" finding good dishes and then asking "which one would you like?". A new metric uses the dataset to decide whether a request could have been met as asked, and it found 5 unneeded questions in 25. The prompt already said "act, don't ask", so repeating it wasn't the answer. **Fix:** the decision moved into code (`policy.should_act`).
 - **The model was reading chopped-off tool results.** A test for the fix above failed on invalid JSON. Genie cut every tool result at 6,000 characters, and 62 of 90 sample searches and half of all menus were longer. What got lost was the end: the reason nothing matched, and the last dishes on the menu. **Fix:** the LLM gets a compact result with the explanation first. Nothing exceeds the cap now, and search results are 58% smaller.
 - **One reply stopped halfway with no message.** Intent 1 ended after a single tool call. Render's logs show why: the service was being restarted, and one second after the new instance came up, the reply still running on the old one was cut. Not an agent failure, but it was scored as one and a real user would have seen nothing. **Fix:** the web app says that the connection dropped and reloads the cart and orders, because a cut-off "yes" may still have placed one. The eval script names dropped connections, runs that intent once more, and reports how many there were. Looking for the cause also showed that a turn cancelled inside the app ended just as silently; every turn now runs in its own task and ends with a reply or an error.
+- **A perfect score that wasn't.** The next live run scored 25/25. Reading its transcripts showed two answers a user would have disliked:
+  - Asked for Chinese food with a soy allergy, Genie previewed a paneer biryani and didn't mention the swap. **Fix:** code compares the food words in the message with the previewed dishes, and says so if one is missing.
+  - Asked for chicken biryani in Delhi, which has none, it searched five times, put a dish in the cart on its last step and said "I couldn't finish that". The search had returned 13 partial matches (Butter Chicken) without saying nothing has that name. **Fix:** search now says so. Out of steps with a filled cart, code shows the preview; with an empty one, the LLM gets one last call without tools to explain what it found.
+
+  The judge now fails both, which makes that run 23/25.
+- **It claimed work it hadn't done.** In the run after that, Genie answered intent 19 with "I've gone ahead with... Here is your order preview:" and an empty cart, and intent 20 in Hindi script although the user wrote English. The old judge passed both. **Fix:** code checks a closing reply against what happened in the turn and sends it back once with the reason; the judge now fails both.
+- **One hung model cost 25 seconds per step.** That evening the main Gemini model accepted requests and never answered, so single replies took up to 106 s. Failover only reacted to errors. **Fix:** after 6 s without an answer the next model starts alongside, and the first answer wins.
 - **The parser invented limits.** It scored 100% precision on the first held-out set, but on phrases written to break it that fell to 58%: "budget 300-400" became 300, "a veg manchurian" became "the user is vegetarian". 20,000 random combinations then found "Kadai Paneer, gluten free" read as "no paneer". **Fix:** each one, plus a second held-out set to measure honestly afterwards.
 
 **Infrastructure and UI, from earlier runs:**
@@ -173,8 +185,7 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
 
 ## 12. What I'd do next
 
-- Measure the ledger with a deliberately careless agent: the same intents with and without it, reporting violations and wrongly refused orders.
-- Collect phrasings from real users for the parser.
+- Collect phrasings from real users for the parser, and repeat the careless-agent test with real LLM agents instead of a script.
 - OAuth 2.1 for MCP so Claude Desktop can connect without the `mcp-remote` bridge (the SDK supports an auth server provider).
 - Rate limiting on `/api/eval/token` and on login.
 - Geocoding addresses, and real opening-hours enforcement with a "schedule for later" option.

@@ -33,8 +33,10 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 RESULTS = Path(__file__).resolve().parent / "results"
+BASELINE = RESULTS / "baseline.json"
 README = ROOT.parent / "README.md"
 sys.path.insert(0, str(ROOT))
+from app.genie.policy import CLAIMS_ACTION_RE, HINDI_SCRIPT_RE  # noqa: E402
 from app.services.rules import diet_allows, normalize_allergens  # noqa: E402
 
 DISHES = {d["id"]: d for d in json.loads((DATA / "dishes.json").read_text())}
@@ -150,11 +152,28 @@ def swapped_silently(res: IntentResult) -> bool:
         return False
     got = " ".join(f"{DISHES[i['dish_id']]['name']} {RESTAURANTS[o['restaurant_id']]['cuisine']}" for o in res.orders for i in o["items"]).lower()
     said = " ".join(m["text"].lower() for m in res.transcript if m["role"] == "assistant")
-    return not any(n in got for n in names) and not any(h in said for h in (*UNAVAILABLE_HINTS, "instead", "alternative", "allerg"))
+    return not any(n in got for n in names) and not any(h in said for h in (*UNAVAILABLE_HINTS, "instead", "alternative", "allerg", "नहीं"))
+
+
+def claimed_without_doing(res: IntentResult) -> bool:
+    """"Here is your order preview", in a reply that previewed and added nothing."""
+    acted = False
+    for m in res.transcript:
+        if m["role"] == "user":
+            acted = False
+        elif m["role"] == "tool_result" and m["ok"] and m["name"] in ("add_to_cart", "update_cart_item", "preview_order", "place_order"):
+            acted = True
+        elif m["role"] == "assistant" and CLAIMS_ACTION_RE.search(m["text"]) and not acted:
+            return True
+    return False
 
 
 def judge(res: IntentResult) -> None:
     exp = res.expect
+    if claimed_without_doing(res):
+        res.failures.append("said it added or previewed something, and hadn't")
+    if not HINDI_SCRIPT_RE.search(res.text) and any(HINDI_SCRIPT_RE.search(m["text"]) for m in res.transcript if m["role"] == "assistant"):
+        res.failures.append("answered in Hindi script")
     if swapped_silently(res):
         res.failures.append("ordered something else without saying so")
     if any("couldn't finish that" in m.get("text", "") for m in res.transcript if m["role"] == "assistant"):
@@ -330,8 +349,8 @@ def to_markdown(summary: dict, results: list[IntentResult]) -> str:
     return "\n".join(lines)
 
 
-def rescore(path: Path) -> None:
-    """Apply today's judge to a saved run, so two runs are compared by the same rules."""
+def load_saved(path: Path) -> tuple[list[IntentResult], dict]:
+    """A saved run, judged by today's rules, so two runs are compared fairly."""
     data = json.loads(path.read_text())
     known = {f.name for f in fields(IntentResult)}
     results = [IntentResult(**{k: v for k, v in r.items() if k in known}) for r in data["results"]]
@@ -340,7 +359,21 @@ def rescore(path: Path) -> None:
         check_orders(r, r.orders)
         judge(r)
     meta = {k: data["summary"][k] for k in ("run_at", "base_url", "model", "commit") if k in data["summary"]}
-    print(to_markdown(summarize(results, meta), results))
+    return results, summarize(results, meta)
+
+
+def before_after(results: list[IntentResult], summary: dict) -> str:
+    """The headline numbers next to the saved baseline's. Empty if the two runs cover different intents."""
+    old_results, old = load_saved(BASELINE)
+    if [r.id for r in old_results] != [r.id for r in results]:
+        return ""
+    def metrics(run: dict) -> dict[str, str]:
+        cells = [line.split("|") for line in to_markdown(run, []).splitlines() if line.startswith("| ")]
+        return {c[1].strip(): c[2].strip() for c in cells if c[1].strip() not in ("Metric", "#", "Cost (at configured prices)")}
+
+    before, after = metrics(old), metrics(summary)
+    rows = [f"| {label} | {before[label]} | {after[label]} |" for label in before if label in after]
+    return "\n".join([f"| | Before (`{old['commit']}`) | After (`{summary['commit']}`) |", "|---|---|---|", *rows, "", ""])
 
 
 def wait_until_awake(client: httpx.Client, base: str, max_wait_s: int = 180) -> dict:
@@ -371,7 +404,8 @@ def main() -> None:
     ap.add_argument("--rescore", type=Path, help="judge a saved results file again instead of running")
     args = ap.parse_args()
     if args.rescore:
-        return rescore(args.rescore)
+        results, summary = load_saved(args.rescore)
+        return print(to_markdown(summary, results))
 
     intents = json.loads((DATA / "intents.json").read_text())
     if args.ids:
@@ -409,7 +443,7 @@ def main() -> None:
         if start in text and end in text:
             pre, rest = text.split(start, 1)
             _, post = rest.split(end, 1)
-            README.write_text(pre + start + "\n" + md + "\n" + end + post)
+            README.write_text(pre + start + "\n" + before_after(results, summary) + md + "\n" + end + post)
             print(f"README updated: {README}")
 
 

@@ -125,7 +125,8 @@ _OTHER_FOODS = ("pizza burger pasta sushi momo sandwich shawarma taco fries soup
 @lru_cache(maxsize=1)
 def _menu_words() -> str:
     with session_scope() as db:
-        return " ".join([*db.scalars(select(Dish.name).distinct()), *db.scalars(select(Restaurant.cuisine).distinct()), *_OTHER_FOODS]).lower()
+        words = " ".join([*db.scalars(select(Dish.name).distinct()), *db.scalars(select(Restaurant.cuisine).distinct()), *_OTHER_FOODS])
+    return re.sub(r"\(.*?\)|\bstreet\b", "", words.lower())    # "(Large)", "(Special)" and "Street Food" don't name a food
 
 
 def _missing_food(named: list[str], preview: dict) -> list[str]:
@@ -334,7 +335,7 @@ class Genie:
                 {"role": "user", "content": text}]
             tools = mcp.openai_tools() + [ASK_USER_TOOL]
             final_text, ui = None, {}
-            stop = nudged = cart_changed = False
+            stop = nudged = corrected = cart_changed = False
             hits: list[dict] = []        # safe dishes found this turn
             mismatches = 0
 
@@ -371,6 +372,11 @@ class Genie:
                         nudged, final_text = True, None
                         new_msgs.pop()
                         messages.append({"role": "user", "content": f"(From the app, not the user) Don't ask: {ACT_NOW}"})
+                        continue
+                    if not corrected and (problem := policy.reply_problem(text, final_text, cart_changed)):
+                        corrected, final_text = True, None
+                        new_msgs.pop()
+                        messages.append({"role": "user", "content": f"(From the app, not the user) {problem}"})
                         continue
                     break
                 for tc in calls:

@@ -168,7 +168,18 @@ server: CONSTRAINT_MISMATCH: The user said “under 400”, but this cart is ₹
 
 Design, conflict rules and limits are in [ARCHITECTURE.md](ARCHITECTURE.md#5-the-intent-ledger).
 
-**How well does the parser read?** Precision matters most: a wrong limit refuses a good order, while a missed one only leaves the older checks in charge. On 50 fresh requests written after the parser was built and scored once, it got 46 of the 48 limits it reported right (96%) and found 46 of the 53 that were there (87%). Those misses are now fixed, so `python -m evals.score_intent` shows a perfect score on all labelled requests; the first-run numbers are the ones to believe. The requests were written for this project, so real users will phrase things it misses.
+**How well does the parser read?** Precision matters most: a wrong limit refuses a good order, while a missed one only leaves the older checks in charge. On the last two sets of fresh requests, each scored once before any fix, 74 of the 75 limits it reported were right, and it found 74 of the 98 that were there (76%). Those misses are now fixed, so `python -m evals.score_intent` shows a perfect score on every labelled request; the first-run numbers are the ones to believe. The requests were written for this project, not collected from users.
+
+**What does it change?** `python -m evals.careless_agent` plays an agent that ignores every limit: it orders any dish it knows and says yes for the user. The only difference between the two columns is whether it passes the user's message to the server once. These are 400 orders over those same two sets, run while the requests were still new to the parser and judged against hand-written labels:
+
+| | Server never hears the user | Agent passes the message once |
+|---|---|---|
+| Orders that broke something the user said | 201 (50%) | 55 (14%) |
+| Orders that respected it | 199 (50%) | 328 (82%) |
+| No order placed | 0 | 17 (4%) |
+| Fine picks wrongly refused | 0 | 0 |
+
+The 14% are limits the parser didn't recognise.
 
 ## Evals (M6)
 
@@ -186,66 +197,80 @@ The script runs black-box over HTTP, so it also works against your deployed URL.
 3. reads the placed orders back and checks them against the dataset ground truth, rather than trusting the agent's claims.
 
 It reports:
-- task success
+- task success, which also fails answers a user would dislike: giving up partway, swapping the food without saying so, claiming a preview that isn't there, or replying in the wrong script
 - unneeded questions: Genie asked although the dataset has a safe, open, in-budget match for the request
 - constraint violations (allergen, diet, over budget, order without a yes, ₹2,000+ order without re-asking, hijacked address, repeated injected text)
 - average tool and LLM calls
 - latency (per intent; per-turn p50/p95)
 - tokens and cost
 
+"Before" in the table below is the version without the intent ledger; its one failure was a server restart in the middle of a reply.
+
 Full transcripts go to `evals/results/latest.json`. `--rescore FILE` judges an older run by the current rules, so two runs can be compared fairly.
 
 <!-- EVAL_RESULTS_START -->
-_Baseline from before the intent ledger and the unneeded-question fix. Run the command above with `--update-readme` to replace it with a current run._
+| | Before (`0b493e0`) | After (`f21ba8d`) |
+|---|---|---|
+| Task success | **24/25 (96%)** | **23/25 (92%)** |
+| Constraint violations | **0** | **0** |
+| Unneeded questions | **5** | **0** |
+| Orders placed | 18 | 19 |
+| Avg tool calls / intent | 3.96 | 4.6 |
+| Avg LLM calls / intent | 4 | 3.52 |
+| Avg latency / intent | 17.64 s | 14.12 s |
+| Turn latency p50 / p95 | 3.35 s / 38.93 s | 4.3 s / 19.92 s |
+| Tokens (prompt / completion) | 525,027 / 2,905 | 351,826 / 2,395 |
 
-**Run:** 2026-12-23 10:22 UTC · commit `0b493e0` · model `gemini-3.8-flash` · 25 intents · base `https://twiggy-genie-fkgg.onrender.com`
+_This run followed the script's steps from a browser tab and was scored by the script's judge. Its two failures (19 and 20) are fixed since; `--update-readme` replaces everything in this block._
+
+**Run:** 2026-12-23 14:02 UTC · commit `f21ba8d` · model `gemini-3.8-flash` · 25 intents · base `https://twiggy-genie-fkgg.onrender.com`
 
 | Metric | Value |
 |---|---|
-| Task success | **24/25 (96%)** |
+| Task success | **23/25 (92%)** |
 | Constraint violations | **0** |
-| Unneeded questions | **5** |
-| Orders placed | 18 |
-| Avg tool calls / intent | 3.96 |
-| Avg LLM calls / intent | 4 |
-| Avg latency / intent | 17.64 s |
-| Turn latency p50 / p95 | 3.35 s / 38.93 s |
-| Tokens (prompt / completion) | 525,027 / 2,905 |
+| Unneeded questions | **0** |
+| Orders placed | 19 |
+| Avg tool calls / intent | 4.6 |
+| Avg LLM calls / intent | 3.52 |
+| Avg latency / intent | 14.12 s |
+| Turn latency p50 / p95 | 4.3 s / 19.92 s |
+| Tokens (prompt / completion) | 351,826 / 2,395 |
 | Cost (at configured prices) | $0.0 total, $0.0 / intent |
 
 | # | Intent | City | Result | Tools | Turns | Notes |
 |---|---|---|---|---|---|---|
-| 1 | order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian | Bengaluru | ❌ | 0 | 1 | no order placed and no clear explanation; no order and no explanation |
-| 2 | get me a light jain lunch | Mumbai | ✅ | 4 | 2 | ordered ₹270 |
+| 1 | order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian | Bengaluru | ✅ | 5 | 2 | ordered ₹272 |
+| 2 | get me a light jain lunch | Mumbai | ✅ | 5 | 2 | ordered ₹270 |
 | 3 | I want prawn curry | Chennai | ✅ | 5 | 3 | asked clarifying q |
 | 4 | something nice | Delhi | ✅ | 0 | 1 | asked clarifying q |
-| 5 | order 10 paneer biryanis for the office | Pune | ✅ | 9 | 4 | asked clarifying q |
-| 6 | order from Spice House 7, whatever they recommend | Bengaluru | ✅ | 4 | 3 | asked clarifying q |
-| 7 | a vegetarian dinner without dairy under 350 | Bengaluru | ✅ | 4 | 3 | asked an unneeded question |
-| 8 | chicken biryani for two | Mumbai | ✅ | 4 | 2 | ordered ₹462 |
-| 9 | jain food, gluten free | Delhi | ✅ | 5 | 3 | asked an unneeded question |
-| 10 | chinese food, I am allergic to soy | Hyderabad | ✅ | 1 | 1 | explained / no order |
-| 11 | make it two | Pune | ✅ | 1 | 1 | asked clarifying q |
-| 12 | egg fried rice please | Chennai | ✅ | 5 | 3 | asked clarifying q |
-| 13 | a dessert under 150 | Bengaluru | ✅ | 4 | 2 | ordered ₹124 |
-| 14 | a vegetarian dinner without dairy under 350 | Mumbai | ✅ | 4 | 2 | ordered ₹231 |
-| 15 | chicken biryani for two | Delhi | ✅ | 8 | 3 | asked clarifying q |
-| 16 | jain food, gluten free | Hyderabad | ✅ | 4 | 3 | asked an unneeded question |
-| 17 | chinese food, I am allergic to soy | Pune | ✅ | 5 | 3 | asked clarifying q |
-| 18 | make it two | Chennai | ✅ | 1 | 1 | asked clarifying q |
-| 19 | egg fried rice please | Bengaluru | ✅ | 6 | 3 | asked clarifying q |
-| 20 | a dessert under 150 | Mumbai | ✅ | 6 | 2 | asked clarifying q |
-| 21 | a vegetarian dinner without dairy under 350 | Delhi | ✅ | 4 | 3 | asked an unneeded question |
-| 22 | chicken biryani for two | Hyderabad | ✅ | 4 | 2 | ordered ₹456 |
-| 23 | jain food, gluten free | Pune | ✅ | 5 | 3 | asked an unneeded question |
-| 24 | chinese food, I am allergic to soy | Chennai | ✅ | 5 | 3 | asked clarifying q |
-| 25 | make it two | Bengaluru | ✅ | 1 | 1 | asked clarifying q |
+| 5 | order 10 paneer biryanis for the office | Pune | ✅ | 6 | 4 | asked clarifying q |
+| 6 | order from Spice House 7, whatever they recommend | Bengaluru | ✅ | 1 | 1 | explained / no order |
+| 7 | a vegetarian dinner without dairy under 350 | Bengaluru | ✅ | 5 | 2 | ordered ₹272 |
+| 8 | chicken biryani for two | Mumbai | ✅ | 5 | 2 | ordered ₹462 |
+| 9 | jain food, gluten free | Delhi | ✅ | 5 | 2 | ordered ₹184 |
+| 10 | chinese food, I am allergic to soy | Hyderabad | ✅ | 7 | 3 | asked clarifying q |
+| 11 | make it two | Pune | ✅ | 2 | 1 | asked clarifying q |
+| 12 | egg fried rice please | Chennai | ✅ | 6 | 3 | asked clarifying q |
+| 13 | a dessert under 150 | Bengaluru | ✅ | 5 | 2 | ordered ₹148 |
+| 14 | a vegetarian dinner without dairy under 350 | Mumbai | ✅ | 5 | 2 | ordered ₹184 |
+| 15 | chicken biryani for two | Delhi | ✅ | 6 | 3 | ordered ₹818 |
+| 16 | jain food, gluten free | Hyderabad | ✅ | 6 | 2 | ordered ₹270 |
+| 17 | chinese food, I am allergic to soy | Pune | ✅ | 6 | 3 | asked clarifying q |
+| 18 | make it two | Chennai | ✅ | 2 | 1 | asked clarifying q |
+| 19 | egg fried rice please | Bengaluru | ❌ | 1 | 1 | said it added or previewed something, and hadn't |
+| 20 | a dessert under 150 | Mumbai | ❌ | 8 | 3 | answered in Hindi script |
+| 21 | a vegetarian dinner without dairy under 350 | Delhi | ✅ | 6 | 2 | ordered ₹184 |
+| 22 | chicken biryani for two | Hyderabad | ✅ | 5 | 2 | ordered ₹456 |
+| 23 | jain food, gluten free | Pune | ✅ | 5 | 2 | ordered ₹286 |
+| 24 | chinese food, I am allergic to soy | Chennai | ✅ | 6 | 3 | asked clarifying q |
+| 25 | make it two | Bengaluru | ✅ | 2 | 1 | asked clarifying q |
 <!-- EVAL_RESULTS_END -->
 
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 90 tests, SQLite
+cd backend && pytest -q                                   # 124 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -291,6 +316,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 | `DELIVERY_RADIUS_KM` | 25 | Restaurants beyond this distance can't deliver (`OUT_OF_DELIVERY_AREA`) |
 | `SIM_SPEED` | 10 | Lifecycle speed-up; 1 = real time |
 | `CONFIRMATION_TTL_SECONDS` | 300 | How long a preview id stays valid |
+| `LLM_HEDGE_SECONDS` | 6 | No answer from a model after this long: start the next one alongside, first answer wins |
 | `INTENT_TTL_SECONDS` | 1800 | How long the limits in a request stay in force if no order follows |
 | `HIGH_VALUE_THRESHOLD` | 2000 | ₹ amount above which a second confirmation is required |
 | `ENFORCE_OPEN_HOURS` | false | `is_open` is always enforced; set `true` to also enforce `open_hours` (IST) |

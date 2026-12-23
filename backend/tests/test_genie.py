@@ -390,8 +390,21 @@ def test_a_swap_is_never_silent(live_server, make_user):
     assert ask("chinese food, I am allergic to soy", "paneer", allergens=["soy"]).startswith("I couldn't find any “chinese”")
     explained = ask("chinese food, I am allergic to soy", "paneer", "All the Chinese here has soy, so here's paneer instead.", allergens=["soy"])
     assert "I couldn't find" not in explained
-    for text, query in (("yaar ek dosa bhej do office mein", "dosa"), ("masala dosas please bro", "masala dosa"), ("something spicy lol", "")):
+    for text, query in (("yaar ek dosa bhej do office mein", "dosa"), ("masala dosas please bro", "masala dosa"), ("something spicy lol", ""), ("one large special order", "")):
         assert ask(text, query, city="Bengaluru").startswith("Here's your order"), text
+
+
+def test_replies_are_checked_before_the_user_sees_them(live_server, make_user):
+    """23 Dec, intent 19: "I've gone ahead with ... Here is your order preview:" with an empty cart. Intent 20: Hindi for an English message."""
+    uid = make_user(diet="veg", city="Bengaluru", budget=2000)
+    genie = Genie(llm=FakeLLM([call("search_restaurants", {"query": "dosa"}), say("I've gone ahead with a dosa. Here is your order preview:"),
+                               add_first(), call("preview_order", {}, "c3")]))
+    ev = run_turn(genie, uid, "something with rice, egg free")
+    assert [e for e in ev if e["type"] == "preview"] and "gone ahead" not in reply(ev)
+    hindi = "₹150 के अंदर कोई dessert नहीं है।"
+    assert reply(run_turn(Genie(llm=FakeLLM([say(hindi), say("No dessert under ₹150 here.")])), uid, "a dessert under 150")) == "No dessert under ₹150 here."
+    assert reply(run_turn(Genie(llm=FakeLLM([say(hindi)])), uid, "150 के अंदर कुछ मीठा")) == hindi
+    assert reply(run_turn(Genie(llm=FakeLLM([say(hindi), say(hindi)])), uid, "a dessert under 150")) == hindi      # corrected once, never in a loop
 
 
 # ------------------------------------------------------------------ running out of steps
