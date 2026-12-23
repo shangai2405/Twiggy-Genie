@@ -236,7 +236,7 @@ _Baseline from before the intent ledger and the unneeded-question fix. Run the c
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 88 tests, SQLite
+cd backend && pytest -q                                   # 89 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 

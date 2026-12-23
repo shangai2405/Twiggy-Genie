@@ -130,6 +130,17 @@ def test_confirmation_flow(make_user):
         assert _code(lambda: orders.place(db, u, p3.confirmation_id)) == "CONFIRMATION_ALREADY_USED"
 
 
+def test_a_placed_order_still_says_what_is_in_it(make_user):
+    """Order lines used to come back with allergens=[] and no veg type, which reads as "nothing to worry about"."""
+    uid = make_user(diet="nonveg", city="Bengaluru", budget=5000)
+    with session_scope() as db:
+        u = db.get(User, uid)
+        before = cart.add(db, u, "D0010").items[0]   # Lemon Rice, contains peanut
+        placed = orders.place(db, u, orders.preview(db, u).confirmation_id)
+        for order in (placed, orders.track(db, u, placed.order_id), orders.list_orders(db, u).orders[0]):
+            assert order.items[0] == before and "peanut" in order.items[0].allergens
+
+
 def test_high_value_needs_acknowledgement(make_user):
     uid = make_user(diet="nonveg", city="Bengaluru", budget=500)
     with session_scope() as db:

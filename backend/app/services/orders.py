@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
-from app.models import CartItem, Order, OrderConfirmation, OrderItem, Restaurant, User
+from app.models import CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
 from app.schemas import AckRequirement, Address, CartLine, OrderList, OrderOut, PreviewResult, TimelineStep
 from app.services import cart as cart_svc
 from app.services import ledger, rules
@@ -257,9 +257,10 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
         steps.append(TimelineStep(status=st, at=at, reached=status != "CANCELLED" and elapsed >= offset))
     if order.cancelled_at is not None:
         steps.append(TimelineStep(status="CANCELLED", at=as_utc(order.cancelled_at), reached=True))
-    lines = [
+    dishes = {d.id: d for d in db.scalars(select(Dish).where(Dish.id.in_([i.dish_id for i in order.items])))}
+    lines = [   # name and price as they were when ordered; the rest from the menu
         CartLine(dish_id=i.dish_id, name=i.name, unit_price=i.unit_price, quantity=i.quantity, line_total=i.unit_price * i.quantity,
-                 prep_minutes=0, veg_type="", allergens=[])
+                 prep_minutes=dishes[i.dish_id].prep_minutes, veg_type=dishes[i.dish_id].veg_type, allergens=dishes[i.dish_id].allergens or [])
         for i in order.items
     ]
     return OrderOut(
