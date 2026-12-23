@@ -1,0 +1,76 @@
+"""The intent parser: accuracy on labelled requests, and no false alarms on the menu itself."""
+import json
+import random
+import re
+from pathlib import Path
+
+import pytest
+
+from app.services import intent
+from evals.score_intent import found, load, rates, score, table
+
+DATA = Path(__file__).resolve().parent.parent / "data"
+DISHES = sorted({re.sub(r"\s*\((Combo|Large|Regular|Special)\)$", "", d["name"]) for d in json.loads((DATA / "dishes.json").read_text())})
+
+
+def test_accuracy_gate():
+    """A wrong limit refuses a good order, so precision has a floor per kind. Recall may be lower: a miss only
+    means the older checks apply."""
+    counts, errors = score(load())
+    print("\n" + table(counts))
+    for kind, c in counts.items():
+        precision, recall = rates(*c)
+        assert precision >= 0.95, (kind, errors)
+        assert recall >= 0.85, (kind, errors)
+
+
+def test_menu_names_are_never_limits():
+    restaurants = [r["name"] for r in json.loads((DATA / "restaurants.json").read_text())]
+    texts = [f.format(d) for d in DISHES for f in ("{}", "one {} please", "2 {}", "add {}", "{} for two")]
+    texts += [f"{a} and {b}" for a in DISHES for b in DISHES] + [f"order from {r}" for r in restaurants]
+    assert [t for t in texts if found(t)] == []
+
+
+def test_random_combinations():
+    """Limits must survive being mixed with each other and with dish names, in any order."""
+    rnd = random.Random(7)
+    money = [("under {}", 1), ("max {} rupees", 1), ("{} ke andar", 1), ("{} tak", 1), ("budget {}", 1), ("below Rs. {}", 1)]
+    time = ["within {} minutes", "in {} min", "{} minute mein", "max {} minutes"]
+    allergy = [("no peanuts", "peanut"), ("without dairy", "dairy"), ("gluten free", "gluten"), ("mungfali nahi", "peanut")]
+    plain = [d for d in DISHES if not re.search("chicken|mutton|prawn|crab|fish|egg|rogan", d, re.I)]
+    for _ in range(3000):
+        n, m = rnd.choice([120, 250, 450, 1500]), rnd.choice([20, 30, 45])
+        a, allergen = rnd.choice(allergy)
+        options = [(rnd.choice(money)[0].format(n), ("max_total", n)), (rnd.choice(time).format(m), ("max_eta", m)),
+                   (a, ("avoid_allergen", allergen)), (rnd.choice(["I'm vegetarian", "shakahari khana"]), ("diet", "veg")),
+                   (rnd.choice(plain), None)]
+        picked = rnd.sample(options, rnd.randint(1, 5))
+        text = rnd.choice([", ", ". "]).join(p[0] for p in picked)
+        assert found(text) == {p[1] for p in picked if p[1]}, text
+
+
+@pytest.mark.parametrize("text,quote", [
+    ("Kuch spicy, 300 ke andar please", "300 ke andar"),
+    ("dinner Under ₹1,200 for us", "Under ₹1,200"),
+    ("₹३०० के अंदर कुछ मीठा", "₹३०० के अंदर"),
+])
+def test_quotes_are_the_users_exact_words(text, quote):
+    assert [c.span for c in intent.parse(text).get("max_total")] == [quote]
+
+
+def test_things_it_cannot_check_are_reported():
+    assert intent.parse("veg thali, no onion no garlic").unchecked == ["onion", "garlic"]
+    assert intent.parse("allergic to sesame").unchecked == ["sesame"]
+    assert intent.parse("under 200 per person").unchecked == ["₹200 per person"]
+
+
+def test_taking_limits_back():
+    assert intent.parse("peanuts are fine").releases == ["avoid_allergen:peanut"]
+    assert "max_total" in intent.parse("no budget limit").releases
+    assert "diet" in intent.parse("non-veg is fine").releases
+    assert [(c.kind, c.value) for c in intent.parse("500 is ok").loosen] == [("max_total", 500)]
+
+
+def test_long_or_odd_input_is_cheap():
+    for t in ("", "   ", "🍕🍕", "under " * 4000, "300 to " * 4000, "no nuts, " * 4000, "\u0900" * 5000):
+        intent.parse(t)
