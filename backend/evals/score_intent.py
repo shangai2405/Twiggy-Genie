@@ -3,12 +3,14 @@
     python -m evals.score_intent              # table per kind, over every labelled request
     python -m evals.score_intent --set heldout2 --errors
 
-data/utterances.jsonl holds labelled requests in four sets:
+data/utterances.jsonl holds labelled requests in six sets:
   dev       written first; the parser was built against these
   heldout   written before the parser existed, scored once before any fix
   stress    adversarial phrasings, added to break it after that first score
   heldout2  written after those fixes, again scored once before any further fix
-Scores on all four are now after-the-fact. ARCHITECTURE.md has the first-run numbers, which are the honest ones.
+  heldout3  the same again
+  heldout4  and again
+Scores on all six are now after-the-fact. ARCHITECTURE.md has the first-run numbers, which are the honest ones.
 """
 import argparse
 import json
@@ -67,7 +69,7 @@ def table(counts: dict) -> str:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--set", choices=["dev", "heldout", "stress", "heldout2"])
+    ap.add_argument("--set", choices=["dev", "heldout", "stress", "heldout2", "heldout3", "heldout4"])
     ap.add_argument("--errors", action="store_true")
     a = ap.parse_args()
     data = load(a.set)

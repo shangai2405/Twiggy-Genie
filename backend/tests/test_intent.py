@@ -74,3 +74,12 @@ def test_taking_limits_back():
 def test_long_or_odd_input_is_cheap():
     for t in ("", "   ", "🍕🍕", "under " * 4000, "300 to " * 4000, "no nuts, " * 4000, "\u0900" * 5000):
         intent.parse(t)
+
+
+@pytest.mark.parametrize("text", [
+    "I don't mind paying more than 400", "don't care if it goes over 500", "the one for ₹249", "I have a 300 rs coupon", "got 200 rupees cashback yesterday",
+    "I reach home in 30 minutes", "order food I will reach home in 30 minutes", "eggs are no problem", "is the paneer out of stock?", "my order of 450 was cold",
+    "call me 10 min before", "is paneer no longer available", "peanuts are fine", "chicken makes me happy", "I paid for 300 rs last time", "for 100 people",
+    "anything over 4 stars", "I hate waiting", "my flat is 1203, tower 5", "call 9876543210", "total 3 dishes"])
+def test_these_are_not_limits(text):
+    assert not [c for c in intent.parse(text).constraints if c.strength == "hard"]

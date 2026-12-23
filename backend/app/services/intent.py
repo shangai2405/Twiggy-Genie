@@ -64,7 +64,7 @@ _CANON = {
     **dict.fromkeys(["bina", "bagair", "बिना", "बगैर"], "bina"),
     **dict.fromkeys(["don't", "dont", "doesn't", "doesnt", "didn't", "do'nt"], "dont"),
     **dict.fromkeys(["can't", "cant", "cannot", "couldn't"], "cant"),
-    **dict.fromkeys(["isn't", "isnt", "aren't", "won't", "wont", "shouldn't", "not"], "not"),
+    **dict.fromkeys(["isn't", "isnt", "aren't", "won't", "wont", "shouldn't", "wouldn't", "wouldnt", "mustn't", "not"], "not"),
     # Hindi comparison words
     **dict.fromkeys(["andar", "ander", "अंदर", "अन्दर"], "andar"), **dict.fromkeys(["ke", "के"], "ke"),
     **dict.fromkeys(["se", "से"], "se"), **dict.fromkeys(["kam", "कम"], "kam"), **dict.fromkeys(["tak", "तक"], "tak"),
@@ -72,15 +72,18 @@ _CANON = {
     **dict.fromkeys(["upar", "uper", "ऊपर"], "upar"), **dict.fromkeys(["neeche", "niche", "नीचे"], "neeche"),
     **dict.fromkeys(["mein", "में"], "mein"), **dict.fromkeys(["sirf", "सिर्फ"], "sirf"),
     # people and preferences
-    **dict.fromkeys(["i'm", "im", "i’m"], "iam"), **dict.fromkeys(["we're", "we’re"], "weare"), "i've": "ive",
-    **dict.fromkeys(["allergic", "allergy", "allergies", "एलर्जी"], "allergic"),
-    **dict.fromkeys(["intolerant", "intolerance"], "intolerant"),
-    **dict.fromkeys(["vegetarian", "vegetarians", "shakahari", "शाकाहारी", "satvik", "saatvik"], "vegetarian"), "वेज": "veg",
+    **dict.fromkeys(["i'm", "im", "i’m"], "iam"), **dict.fromkeys(["we're", "we’re"], "weare"), **dict.fromkeys(["i've", "we've"], "ive"),
+    **dict.fromkeys(["allergic", "allergy", "allergies", "alergic", "alergy", "anaphylactic", "anaphylaxis", "एलर्जी"], "allergic"),
+    **dict.fromkeys(["intolerant", "intolerance", "sensitive", "sensitivity"], "intolerant"),
+    **dict.fromkeys(["vegetarian", "vegetarians", "vegitarian", "vegeterian", "vegatarian", "veggitarian", "shakahari", "शाकाहारी", "satvik", "saatvik"], "vegetarian"), "वेज": "veg",
     **dict.fromkeys(["eggetarian", "eggitarian", "eggtarian"], "eggetarian"), "जैन": "jain",
     **dict.fromkeys(["spicy", "teekha", "tikha", "teekhi", "tikhi", "mirchi", "mirch", "तीखा"], "spicy"),
     **dict.fromkeys(["ok", "okay", "fine", "chalega", "chalegi", "theek", "thik", "allowed"], "ok"),
     **dict.fromkeys(["aur", "और", "&", "+", "plus"], "and"), **dict.fromkeys(["ya", "nor", "/"], "or"),
-    "maximum": "max", "upto": "up to",
+    "maximum": "max", "upto": "up to", "<": "under", "≤": "under",
+    # common typos
+    **dict.fromkeys(["budjet", "buget", "bugdet"], "budget"), **dict.fromkeys(["glutten", "gluton"], "gluten"), "diary": "dairy",
+    **dict.fromkeys(["penut", "penuts", "peanutes"], "peanut"), **dict.fromkeys(["panner", "paner", "panneer"], "paneer"),
 }
 _ALLERGEN_WORDS: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(["peanut", "peanuts", "groundnut", "groundnuts", "mungfali", "moongfali", "mungphali", "moongphali",
@@ -204,6 +207,8 @@ def _tokenise(raw: str) -> list[_Tok]:
     out: list[_Tok] = []
     for m in _TOKEN_RE.finditer(raw):
         t = m.group().lower().replace("’", "'")
+        if t.endswith("'s"):                      # "my budget's 300"
+            t = t[:-2]
         if t[0].isdigit():
             t = t.translate(_DEVANAGARI_DIGITS).replace(",", "")
             value = float(t[:-1]) * 1000 if t.endswith("k") else float(t)
@@ -307,17 +312,24 @@ _AMOUNT = rf"(?:a )?(?:(?P<c1>rs) )?{_N}(?: (?P<c2>rs)(?= |$))?"
 _NOT_MONEY = (r"(?! (?:min|hr|half|and a half|calories?|cal|kcal|kms?|gms?|g|grams?|kg|ml|stars?|people|persons?|log|guests|friends|"
               r"items?|dish|dishes|plates?|pieces?|pcs|portions?|servings?|orders?|things?|of us|days?|pm|am|baje|%|percent|rated|m|mtrs?|"
               r"met(?:er|re)s?|kilomet\w+|miles?|cals|carbs|protein|calory|reviews?|ratings?|likes|followers)(?: |$))")
-_OVER = r"(?:over|above|beyond|more than|exceed|exceeding|cross|upar)"
+_OVER = r"(?:over|above|beyond|past|more than|exceed|exceeding|cross|upar)"
 _AT_MOST = (
     r"(?:(?<!not )(?:under|below|beneath|less than|lesser than|lower than|cheaper than|within|inside|max|max of|up to|till|at most|"
-    r"capped at|cap of|cap it at)"
-    rf"|(?:not|no|nothing|never|dont|dont go|dont spend|dont want to go|dont want to spend|cant go|cant spend|not go|not be) {_OVER}"
-    r"|not (?:to )?exceed)"
+    r"capped at|cap of|cap it at|sub)"
+    # "don't want to pay more than". Only these words may stand between, so "don't mind paying more than" isn't a limit.
+    r"|(?:not|no|nothing|never|dont|cant)(?: (?:want|wish|plan|like|need|to|let|make|the|my|bill|total|price|it|be|go|going|pay|paying|spend|"
+    r"spending|cost|costing|afford|willing|able|looking|feel|feeling|bother|with|show|suggest|me|any|dishes|options|ok|get|this|that|order|much|anything|a|single|rs|penny|paisa|charge|come)){0,6} "
+    rf"{_OVER}|not (?:to )?exceed)"
 )
+_NO_COUPON = r"(?! (?:coupon|voucher|off|discount|cashback|gift|credits?|card|points)\b)"
+_ALL_I_HAVE = r"(?:all|the most|about all)(?: (?:that|what))? (?:i|we|ive|iam|weare)\b"
 _MONEY_PATTERNS = [
     rf"\b{_AT_MOST} {_AMOUNT}{_NOT_MONEY}",
     rf"\bkeep (?:it|this|that|the bill|the total|the price|total|bill) (?:to|at) {_AMOUNT}{_NOT_MONEY}",
-    rf"\b(?:budget|limit|cap|max (?:total|budget|price|spend|amount))(?: (?:is|of|hai|ka|sirf|only|just))* {_AMOUNT}{_NOT_MONEY}",
+    rf"\b(?:budget|limit|cap|total|max (?:total|budget|price|spend|amount))"
+    rf"(?: (?:is|of|hai|ka|sirf|only|just|should|be|for|today|tonight|this|meal|lunch|dinner|,))* {_AMOUNT}{_NOT_MONEY}",
+    rf"\bcap (?:it|this|that|the \w+) at {_AMOUNT}{_NOT_MONEY}", rf"\bsay {_AMOUNT}{_NOT_MONEY}",
+    rf"(?<!\S){_AMOUNT} (?:hai|hain) (?:mere|hamare|apne) paas\b",
     rf"\b(?:stretch|extend|push|go)(?: it)?(?: up)? to {_AMOUNT}{_NOT_MONEY}",
     rf"\bbetween (?:rs )?\d+(?: rs)?(?: and)? {_AMOUNT}{_NOT_MONEY}",
     rf"\bbetween {_AMOUNT}{_NOT_MONEY}",
@@ -328,8 +340,13 @@ _MONEY_PATTERNS = [
     rf"\bsirf {_AMOUNT} (?:hai|hain|hi)\b",
     rf"(?<!\S){_AMOUNT}{_NOT_MONEY}(?: (?:to spend|as (?:the|a|my)|ka|ki|ke|ka hi))? "
     r"(?:max|tops|or less|or under|or below|or cheaper|at most|at max|andar|ke andar|ke under|ke neeche|se kam|se neeche|tak|"
-    r"budget|limit|cap|ka budget|ki limit)\b",
+    r"budget|limit|cap|ka budget|ki limit|total|in total|all in|overall)\b",
     rf"(?<!\S){_AMOUNT}{_NOT_MONEY} se (?:zyada|upar)(?: (?:ka|ki|ke))? (?:nahi|na|mat)\b",
+    rf"(?<!\S){_AMOUNT} is (?:{_ALL_I_HAVE}|(?:my|our|the)(?: absolute| total| upper| max)? (?:limit|max|budget|cap|ceiling)\b)",
+    rf"\b(?:wallet|purse|pocket|account|gpay|paytm|upi|jeb)(?: (?:has|have|only|just|mein|me|is|with|got|sirf|there))* {_AMOUNT}{_NOT_MONEY}",
+    rf"\b(?:i|we|ive)(?: (?:only|just|have|got))+ (?P<c1>rs) {_N}{_NO_COUPON}", rf"\b(?:i|we|ive)(?: (?:only|just|have|got))+ {_N} (?P<c2>rs){_NO_COUPON}",
+    rf"\b(?:can|could|willing to|happy to|ready to|able to|want to)(?: only| just)? (?:afford|spend|pay|manage)(?: (?:about|around|only|just|like))* {_AMOUNT}{_NOT_MONEY}",
+    rf"(?<!the 1 )\bfor (?P<c1>rs) {_N}{_NO_COUPON}", rf"(?<!the 1 )\bfor {_N} (?P<c2>rs){_NO_COUPON}",   # not "the one for ₹249"
 ]
 _MONEY_RE = [re.compile(p) for p in _MONEY_PATTERNS]
 _EACH_AFTER_RE = re.compile(r"^(?: ,)? (?:rs )?(?:each|apiece|per (?:plate|dish|item|piece)|a plate|har ek)\b")
@@ -339,8 +356,16 @@ _STRETCH_RE = re.compile(r"\b(?:stretch|extend|can go|could go|push|if needed|at
 
 _DUR = (r"(?:(?P<h>\d+(?:\.\d+)?) hr(?: (?:and )?(?P<hm>\d+) min)?|(?P<nh>\d+) and a half hr|(?P<half>half (?:an? )?hr)|"
         r"(?P<an>an? hr)|(?P<m>\d+(?:\.\d+)?) min)(?= |$)")
+_ARRIVES = r"(?:here|arrives?|arriving|reach|reaches|come|comes|delivered|with me|at my door|served)"
 _TIME_PATTERNS = [
-    rf"\b(?:{_AT_MOST}|no longer than|not longer than|not take {_OVER}) {_DUR}",
+    rf"\b(?:{_AT_MOST}|(?:not|no|never|dont|cant)(?: (?:want|to|take|wait|waiting|be|it|the|delivery|food|like|let|make|me|us|keep|any)){{0,5}} "
+    rf"(?:longer than|{_OVER})) {_DUR}",
+    # the subject has to be the food: "it needs to be here in 25 min", never "I reach home in 25 min"
+    rf"\b(?:it|food|order|this|that|delivery|lunch|dinner|breakfast|meal|something|anything|everything)"
+    rf"(?: (?!(?:i|we|iam|he|she|they|my|our)\b)[a-z]+){{0,5}} {_ARRIVES}(?: (?!(?:i|we)\b)[a-z]+){{0,2}} (?:in|before) {_DUR}",
+    rf"(?<!\S){_DUR} is (?:{_ALL_I_HAVE}|(?:my|the) (?:limit|max)\b)",
+    rf"\b(?:i|we|ive)(?: (?:have|got))? (?:only|just)(?: (?:have|got))? {_DUR}",
+    rf"(?<!\S){_DUR} delivery\b",
     rf"(?<!\S){_DUR} (?:max|tops|or less|or under|or sooner|or faster|at most|andar|ke andar|ke under|se kam|se pehle|tak)\b",
     rf"(?<!\S){_DUR} se (?:zyada|upar)(?: (?:ka|ki|ke))? (?:nahi|na|mat)\b",
 ]
@@ -349,7 +374,7 @@ _TIME_RE = [re.compile(p) for p in _TIME_PATTERNS]
 _LOOSE_TIME_RE = [re.compile(rf"\bin {_DUR}"), re.compile(rf"(?<!\S){_DUR} (?:mein|me|main)\b")]
 _SCHEDULE_RE = re.compile(r"\b(?:home|reach|reaching|meeting|flight|train|bus|class|call|leave|leaving|guests?|starts?|starting|"
                           r"back|landing|movie|match|office|free|opens?|opening|closes?|closing|ghar|pahunch\w*|nikal\w*|remind|raha|rahi)\b")
-_PAST_RE = re.compile(r"\b(?:last time|yesterday|last week|took|paid|was|tha|thi|the last)\b")
+_PAST_RE = re.compile(r"\b(?:last time|yesterday|last week|took|paid|was|tha|thi|the last|ordered)\b")
 
 _NO_BUDGET_RE = re.compile(r"\b(?:no (?:budget |price )?limit|(?:budget|price|money|cost) (?:dont matter|no bar|is no (?:issue|problem|bar)|is not an? (?:issue|problem))|"
                            r"(?:ignore|forget) (?:the |my )?(?:budget|limit|price)|go over (?:the |my )?(?:budget|limit)|over budget is ok|kitna bhi)\b")
@@ -425,9 +450,22 @@ _NEG_BEFORE = [p.split() for p in (
     "nothing that contains", "nothing that has", "nothing containing", "nothing with", "dont want any", "dont want", "dont eat",
     "dont like", "dont add", "dont put", "dont include", "dont use", "cant have", "cant eat", "cant do", "cant take",
     "cant tolerate", "never eat", "iam off", "staying off", "stay away from", "staying away from", "cut out", "given up", "leave out", "hold the", "free of", "free from", "without", "avoiding", "avoid", "skip", "exclude",
-    "excluding", "except for", "except", "other than", "apart from", "anything but", "everything but", "minus", "sans", "bina", "no")]
+    "excluding", "except for", "except", "other than", "cant digest", "cant stomach", "cant stand", "cant handle", "hate", "hates",
+    "dislike", "dislikes", "not a fan of", "not eating", "not having", "not ok to eat", "not ok to have", "no longer eat", "stopped eating",
+    "gave up", "dont do", "dont consume", "dont touch", "never touch", "stay off", "keep away from", "steer clear of", "no more", "0", "apart from", "anything but", "everything but", "minus", "sans", "bina", "no")]
 _ALLERGY_BEFORE = [p.split() for p in ("allergic to", "intolerant to", "allergic for", "allergic from", "allergic reaction to",
-                                       "allergic reactions to", "allergic")]
+                                       "allergic reactions to", "allergic", "reaction to", "reactions to", "react to", "reacts to",
+                                       "react badly to", "reacts badly to", "hives from", "rash from", "rashes from", "sick from",
+                                       "ill from", "break out from", "breaks out from")]
+_WHO = r"(?:me|us|him|her|them|my \w+)"
+_SOFTENER = r"^(?:(?:is|are|will|would|could|can|might|may|literally|actually|really|always|just|also|definitely|strictly|totally|completely|a|an) )*"
+# "peanuts could kill me", "shrimp makes me sick"
+_HARMS_RE = re.compile(_SOFTENER + rf"(?:kills? {_WHO}|poison|deadly|fatal|lethal|dangerous|(?:make|makes|made) {_WHO}(?: \w+)? "
+                       r"(?:sick|ill|itch|itchy|sneeze|swell|vomit|puke|unwell|bloated)\b|"
+                       rf"(?:give|gives|gave) {_WHO}(?: \w+)? (?:hives|rash|rashes|allergic|cramps|gas|acidity|trouble|problems?|pain|headaches?|migraines?)\b|"
+                       rf"(?:upset|upsets) (?:me|us|my|his|her)\b|(?:dont|not) (?:agree|sit)(?: well)? with {_WHO}|(?:problem|issue) for {_WHO})")
+# "gluten is a no-go", "paneer is off limits"
+_OFF_LIMITS_RE = re.compile(_SOFTENER + r"(?:(?:no go|off limits|not ok|not an option|out of the question|banned|forbidden)\b|(?:strict|big|hard|firm|absolute) no(?= ,|$))")
 # Statements that there is no such limit. Those ending in "allergic" deny every allergy, the others only what they name.
 _NOT_ALLERGIC = [p.split() for p in (
     "not allergic to", "no allergic to", "dont have any allergic to", "no known allergic to", "no problem with", "no issue with",
@@ -573,6 +611,18 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
                 add(hits, first, k, False)
                 i = k + 1
                 continue
+            if word in ("out", "off", "away") and {"leave", "keep", "take", "leaving"} & set(words[max(0, first - 3):first]):
+                add(hits, first, k, False)          # "leave the nuts out"
+                i = k + 1
+                continue
+            while j < n and words[j] in ("products", "product", "items", "stuff"):   # "milk products are a strict no"
+                j += 1
+            rest = " ".join(words[j:j + 12])
+            if bad := _HARMS_RE.match(rest) or _OFF_LIMITS_RE.match(rest):
+                last = j + len(bad.group().split()) - 1
+                add(hits, first, last, bad.re is _HARMS_RE)
+                i = last + 1
+                continue
             tail = " ".join(words[j:j + 3])
             if re.match(r"(?:is |are |bhi |also )*ok\b", tail):   # "peanuts are fine"
                 release(hits, first, j)
@@ -592,13 +642,16 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
 # "veg" alone is usually part of a dish name (Veg Hakka Noodles), so it only counts when it describes the person or
 # the meal: "I'm veg", "veg food", "something veg under 300". "vegetarian" in full always does.
 _VEG_NEXT = (r"(?:food|foods|khana|khaana|meals?|dinner|lunch|breakfast|snacks?|options?|dish|dishes|restaurant|place|hona|chahiye|"
-             r"please|bhej\w*|mangwa\w*|manga\w*|only|hi|wala|items?|hoon|hu|hun|hain|hai|diet|person|people|and|but|so|under|below|within|"
+             r"please|bhej\w*|mangwa\w*|manga\w*|dila\w*|khila\w*|dedo|dena|lao|bata\w*|dikha\w*|order|khate|khati|khata|only|hi|wala|items?|hoon|hu|hun|hain|hai|diet|person|people|and|but|so|under|below|within|"
              r"max|in|with|without|no|for|,)")
 _VEG_RE = re.compile(rf"(?<!non )(?<!not )(?<!not a )\b(?:(?:iam|weare|i am|we are|main|mai)(?: all| a)? )?"
                      rf"(?:vegetarian\b|(?:pure |strictly |only |sirf )?veg(?= {_VEG_NEXT}(?: |$)|$))")
 _NO_NONVEG_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat|not) (?:any )?(?:non veg|nonveg)\b"
                            r"|\b(?:non veg|nonveg)(?: bilkul)? (?:nahi|mat|na)\b")
 _NO_MEAT_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat) (?:any )?meat\b|\bmeat ?(?:free|less)\b")
+# "don't eat meat or eggs", "no eggs or meat"
+_NO_MEAT_NO_EGG_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat|never eat|not eating) (?:any )?(?:"
+                                r"meat(?: ,)?(?: (?:or|and|no|any|fish|chicken|mutton|seafood|,))* eggs?|eggs?(?: ,)?(?: (?:or|and|no|any|,))* meat)\b")
 _JAIN_RE = re.compile(r"(?<!not )(?<!non )(?<!mr )(?<!mrs )(?<!ms )(?<!dr )(?<!shri )\b(?:(?:iam|weare|i am|we are)(?: all| a)? )?jain\b")
 _ANY_DIET_RE = re.compile(r"\b(?:non veg|nonveg|meat)(?: (?:is|bhi|also|too))* ok\b|\bnot (?:a )?(?:veg|vegetarian)\b")
 
@@ -608,13 +661,15 @@ def _diet(text: _Text, used: set[int], rejected: set[int], out: ParsedIntent) ->
     m = diet = None
     if m := re.search(r"\beggetarian\b", norm):
         diet = "eggetarian"
-    elif m := re.search(r"\bvegan\b", norm):
+    elif m := re.search(r"\bvegan\b|\bplant based\b|\bno animal products\b", norm):
         diet = "veg"
         if ("avoid_allergen", "dairy") not in {(c.kind, c.value) for c in out.constraints}:
             out.constraints.append(Constraint("avoid_allergen", "dairy", text.quote(*text.tokens_of(*m.span()))))
     elif m := _JAIN_RE.search(norm):
         diet = "jain"
     elif m := _NO_NONVEG_RE.search(norm):
+        diet = "veg"
+    elif m := _NO_MEAT_NO_EGG_RE.search(norm):
         diet = "veg"
     elif m := _NO_MEAT_RE.search(norm):
         diet = "eggetarian"
