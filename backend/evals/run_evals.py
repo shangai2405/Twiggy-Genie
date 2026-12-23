@@ -274,6 +274,23 @@ def to_markdown(summary: dict, results: list[IntentResult]) -> str:
     return "\n".join(lines)
 
 
+
+def wait_until_awake(client: httpx.Client, base: str, max_wait_s: int = 180) -> dict:
+    """Free hosting (e.g. Render) sleeps when idle and answers with a "waking up" page first.
+    Poll /api/health until it returns JSON instead of crashing on the first request."""
+    deadline = time.time() + max_wait_s
+    while True:
+        try:
+            r = client.get(f"{base}/api/health")
+            if r.status_code == 200:
+                return r.json()
+        except (httpx.HTTPError, ValueError):
+            pass
+        if time.time() > deadline:
+            raise SystemExit(f"{base} did not wake up within {max_wait_s}s; open {base}/api/health and retry.")
+        print("Waiting for the server to wake up...", flush=True)
+        time.sleep(5)
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://localhost:8000")
@@ -292,7 +309,7 @@ def main() -> None:
     base = args.base_url.rstrip("/")
     results: list[IntentResult] = []
     with httpx.Client(timeout=60) as client:
-        health = client.get(f"{base}/api/health").json()
+        health = wait_until_awake(client, base)
         print(f"Running {len(intents)} intents against {base} ({health})")
         for intent in intents:
             r = run_intent(client, base, intent, args.max_turns)
