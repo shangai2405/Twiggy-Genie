@@ -36,7 +36,7 @@ const MIC_HELP: Record<VoiceProblem, string> = {
   blocked: "The microphone is blocked for this site. Click the icon left of the web address, allow the microphone, and try again. On a Mac, your browser also needs permission under System Settings, Privacy & Security, Microphone.",
   "no-mic": "No microphone found. Connect one, or type your message.",
   "in-use": "Another app is using the microphone. Close it there and try again.",
-  silence: "I didn't hear anything. Check that the right microphone is selected and try again.",
+  silence: "I didn't catch any words. Check that the right microphone is selected, then try again.",
   unsupported: "This browser can't use the microphone here. Please open the site in Chrome, Safari, Edge or Firefox.",
   failed: "That didn't work. Please try again, or type your message.",
 };

@@ -165,10 +165,13 @@ The LLM only says who wants what. The rest is code (`services/planner.py`):
 1. **The list is checked against the user's words.** If "Jain" or "peanuts" was said and nobody on the list has it, it applies to everyone. "₹250 each" becomes each person's limit even if the LLM leaves it out.
 2. **One restaurant if possible.** Only when no single one can do it are two combined, for ₹40 extra, with one rider doing both pickups. The fee is a line of its own in the options, cart, preview and order.
    This also happens halfway through an order: "for Shyam hakka noodles", and the restaurant in the cart has none. Genie adds them from a second one by itself, says what that costs, and asks "Shall I order from both?". If the LLM would rather ask the user what to do, code does it instead.
+   "No, only one" gets a clear choice: what each of the two has, or both.
 3. **Up to three options:** cheapest, quickest and best rated, and only the ones that really differ. The first one arrives within the hour if anything can.
 4. **The first option goes into the cart and is previewed.** "Option 2" switches, "yes" orders.
 
 After the order, each restaurant has its own timeline (accepted, cooking, packed, with the rider), because each cooks at its own pace.
+
+**Several orders at once.** Placing another order while one is on its way is fine: each has its own card with its own progress, the chat's updates name the restaurant, and "where is my order?" covers all of them. One connection, `GET /api/orders/events`, keeps them all live and picks up again after a restart.
 
 What can't be had is named ("I couldn't get: butter chicken") instead of being swapped silently.
 
@@ -178,7 +181,7 @@ Any MCP client can do the same with `plan_order`, `use_plan` and `preview_order`
 
 Tap the microphone, speak, and the words appear in the message box, ready to correct or send. "Voice on" reads Genie's replies aloud.
 
-Chrome shows the words live through its own speech service. Many browsers offer the same API without a service behind it, so the voice is also recorded, and where no words arrive the recording goes to `POST /api/genie/transcribe`, which has the same models write it down (Hindi as Hinglish, with the menu's dish names as a hint). It isn't stored. A blocked or missing microphone gets a message that says what to do.
+Chrome shows the words live through its own speech service. Many browsers offer the same API without a service behind it, so the voice is also recorded, and where no words arrive the recording goes to `POST /api/genie/transcribe`, which has the same models write it down (Hindi as Hinglish, with the menu's dish names as a hint). It isn't stored. Before any model hears it, code checks that there is a voice in it (`services/speech.py`): from silence or noise, models invent orders. A blocked or missing microphone gets a message that says what to do.
 
 ## The intent ledger
 
@@ -304,7 +307,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 189 tests, SQLite
+cd backend && pytest -q                                   # 217 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -317,8 +320,10 @@ The suite covers:
 - per-user isolation over real MCP HTTP, and bad tokens rejected with 401
 - the intent ledger: an agent that forgets a limit, passes a looser one, retries without the user's words, or tries to override an allergen
 - group orders and two-restaurant orders: who may eat what, limits per person, the extra fare, "cheapest" compared with every pair of kitchens in the city, and changing the cart afterwards
-- a second restaurant without being told, what stays in the cart, and a timeline per restaurant
-- voice: what is sent, the next model taking over, silence and failure told apart
+- a second restaurant without being told, every answer to "Shall I order from both?", what stays in the cart, and a timeline per restaurant
+- several orders on their way: tracking, one live connection for all, and what Genie says about them
+- voice: what is sent, the next model taking over, silence and failure told apart, and no model asked about silence, noise, hum or clicks
+- the model's own thoughts kept out of the chat
 - the parser: accuracy floors per kind of limit, no false alarms on any dish or restaurant name, and thousands of random phrase combinations
 - Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, none when the request is clear, refused cancels, and a stream that always ends with a reply or an error
 

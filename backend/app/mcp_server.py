@@ -297,9 +297,10 @@ async def place_order(
 
 @mcp.tool(annotations=READ_ONLY)
 async def track_order(
-    order_id: Annotated[str | None, Field(description="Order id like TWG-1A2B3C4D; omit for the most recent order")] = None,
+    order_id: Annotated[str | None, Field(description="Order id like TWG-1A2B3C4D; omit for the newest order still on its way")] = None,
 ) -> OrderOut:
-    """Live status of an order (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED), with timeline and minutes remaining."""
+    """Live status of an order (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED), with timeline and minutes remaining.
+    `also_running` lists the user's other orders on their way: several can run at once, so tell the user about all of them."""
     return await _as_user(lambda db, u: orders.track(db, u, order_id))
 
 

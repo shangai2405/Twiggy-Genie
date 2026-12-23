@@ -13,13 +13,14 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.models import CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
-from app.schemas import AckRequirement, Address, CartLine, KitchenStep, KitchenView, OrderList, OrderOut, PersonView, PreviewResult, RestaurantRef, TimelineStep
+from app.schemas import AckRequirement, Address, CartLine, KitchenStep, KitchenView, OrderList, OrderOut, OrderRef, PersonView, PreviewResult, RestaurantRef, TimelineStep
 from app.services import cart as cart_svc
 from app.services import ledger, planner, rules
 from app.services.errors import DomainError, not_found
 from app.services.users import user_address
 
 CANCELLABLE = ("PLACED", "ACCEPTED")
+FINAL = ("DELIVERED", "CANCELLED")
 
 
 def utcnow() -> datetime:
@@ -223,7 +224,9 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
     ledger.clear(db, user, "ordered")
     planner.close(db, user)
     db.flush()
-    return order_out(db, order, now)
+    out = order_out(db, order, now)
+    out.also_running = also_running(db, user, order.id, now)
+    return out
 
 
 # ---------------------------------------------------------------- lifecycle simulator
@@ -308,7 +311,7 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
         placed_at=placed,
         eta_minutes=order.eta_minutes,
         estimated_delivery_at=placed + timedelta(minutes=order.eta_minutes / speed),
-        minutes_remaining=0 if status in ("DELIVERED", "CANCELLED") else max(0, round(order.eta_minutes - elapsed)),
+        minutes_remaining=0 if status in FINAL else max(0, round(order.eta_minutes - elapsed)),
         timeline=steps,
         kitchens=kitchen_views(order, stops, named, elapsed, status == "CANCELLED") if len(rests) > 1 else [],
         can_cancel=status in CANCELLABLE,
@@ -318,28 +321,49 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
     )
 
 
+def _orders_of(user: User):
+    return select(Order).where(Order.user_id == user.id).options(selectinload(Order.items), selectinload(Order.restaurant)).order_by(Order.placed_at.desc())
+
+
+def running(db: Session, user: User, now: datetime) -> list[Order]:
+    """Every order still on its way, newest first: nothing stops a user from placing another one while they wait."""
+    return [o for o in db.scalars(_orders_of(user).limit(20)) if status_at(o, now) not in FINAL]
+
+
 def _get_order(db: Session, user: User, order_id: str | None) -> Order:
-    stmt = select(Order).where(Order.user_id == user.id).options(selectinload(Order.items), selectinload(Order.restaurant))
     if order_id:
-        order = db.scalar(stmt.where(Order.id == order_id.strip().upper()))
+        order = db.scalar(_orders_of(user).where(Order.id == order_id.strip().upper()))
     else:
-        order = db.scalar(stmt.order_by(Order.placed_at.desc()).limit(1))
+        order = db.scalar(_orders_of(user).limit(1))
     if not order:
         raise not_found("ORDER_NOT_FOUND", "No such order for this user." if order_id else "This user has no orders yet.")
     return order
 
 
+def also_running(db: Session, user: User, order_id: str, now: datetime) -> list[OrderRef]:
+    others = [order_out(db, o, now) for o in running(db, user, now) if o.id != order_id]
+    return [OrderRef(**{k: getattr(o, k) for k in OrderRef.model_fields}) for o in others]
+
+
 def track(db: Session, user: User, order_id: str | None = None) -> OrderOut:
-    return order_out(db, _get_order(db, user, order_id))
+    """One order, and what else is on its way. Without an id: the newest one that hasn't arrived yet."""
+    now = utcnow()
+    order = _get_order(db, user, order_id) if order_id else next(iter(running(db, user, now)), None) or _get_order(db, user, None)
+    out = order_out(db, order, now)
+    out.also_running = also_running(db, user, order.id, now)
+    return out
+
+
+def live(db: Session, user: User, seen: set[str]) -> list[OrderOut]:
+    """The orders on their way, plus those in `seen` that have just arrived or were cancelled."""
+    now = utcnow()
+    rows = {o.id: o for o in [*running(db, user, now), *(db.scalars(_orders_of(user).where(Order.id.in_(seen))) if seen else [])]}
+    return [order_out(db, o, now) for o in rows.values()]
 
 
 def list_orders(db: Session, user: User, limit: int = 10) -> OrderList:
-    rows = db.scalars(
-        select(Order).where(Order.user_id == user.id).options(selectinload(Order.items), selectinload(Order.restaurant))
-        .order_by(Order.placed_at.desc()).limit(limit)
-    ).all()
     now = utcnow()
-    return OrderList(orders=[order_out(db, o, now) for o in rows])
+    return OrderList(orders=[order_out(db, o, now) for o in db.scalars(_orders_of(user).limit(limit)).all()])
 
 
 def cancel(db: Session, user: User, order_id: str, reason: str = "") -> OrderOut:

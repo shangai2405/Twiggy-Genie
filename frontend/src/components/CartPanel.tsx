@@ -107,11 +107,28 @@ function KitchenRoad({ kitchen: k }: { kitchen: Kitchen }) {
   );
 }
 
+/** One order's progress. Several can be on their way at once, so each has its own card. */
+function Ticket({ order, brief, onCancel }: { order: Order; brief: boolean; onCancel: (id: string) => void }) {
+  const cancelled = order.status === "CANCELLED", two = !!order.kitchens?.length;
+  return (
+    <section className={`ticket ${order.status.toLowerCase()}`} aria-label={`Order from ${order.restaurant_name}`}>
+      <h3>{cancelled ? "Order cancelled" : order.status === "DELIVERED" ? "Delivered, enjoy! 🎉" : `Arriving in about ${order.minutes_remaining} min`}</h3>
+      <p>{two ? "Two restaurants, one rider" : order.restaurant_name}, ₹{order.total}</p>
+      <p>Order {order.order_id}</p>
+      {brief && !two && <p>{order.items.map((l) => (l.quantity > 1 ? `${l.quantity} × ${l.name}` : l.name)).join(", ")}</p>}
+      {!cancelled && (two ? order.kitchens!.map((k) => <KitchenRoad key={k.id} kitchen={k} />)
+        : <Road steps={STEPS.map((s) => LABEL[s])} at={STEPS.indexOf(order.status)} />)}
+      {!cancelled && !brief && <Dishes people={order.people} items={order.items} />}
+      {order.can_cancel && <button className="plain" onClick={() => onCancel(order.order_id)}>Cancel order</button>}
+    </section>
+  );
+}
+
 type Props = {
   cart: Cart | null;
   unchecked: string[];
   preview: Preview | null;
-  order: Order | null;
+  orders: Order[];
   busy: boolean;
   open: boolean;                 // phones only: the panel is a sheet there
   onClose: () => void;
@@ -120,9 +137,9 @@ type Props = {
   onCancelOrder: (id: string) => void;
 };
 
-export default function CartPanel({ cart, unchecked, preview, order, busy, open, onClose, onConfirm, onChange, onCancelOrder }: Props) {
+export default function CartPanel({ cart, unchecked, preview, orders, busy, open, onClose, onConfirm, onChange, onCancelOrder }: Props) {
   const bill = preview ?? (cart && !cart.is_empty ? cart : null);
-  const live = !!order && !["DELIVERED", "CANCELLED"].includes(order.status);
+  const live = orders.filter((o) => !["DELIVERED", "CANCELLED"].includes(o.status));
   // the tiffin already shows how much of their limit each person has used
   const limits = (cart?.constraints ?? []).filter((c) => !(c.kind === "person_budget" && c.status === "ok" && bill?.people?.length));
   useEffect(() => {
@@ -132,23 +149,20 @@ export default function CartPanel({ cart, unchecked, preview, order, busy, open,
     return () => window.removeEventListener("keydown", esc);
   }, [open, onClose]);
 
-  const ticket = order && (
-    <section className={`ticket ${order.status.toLowerCase()}`}>
-      <h3>{order.status === "CANCELLED" ? "Order cancelled" : order.status === "DELIVERED" ? "Delivered, enjoy! 🎉" : `Arriving in about ${order.minutes_remaining} min`}</h3>
-      <p>{order.kitchens?.length ? "Two restaurants, one rider" : order.restaurant_name}, ₹{order.total}</p>
-      <p>Order {order.order_id}</p>
-      {order.status !== "CANCELLED" && (order.kitchens?.length ? order.kitchens.map((k) => <KitchenRoad key={k.id} kitchen={k} />)
-        : <Road steps={STEPS.map((s) => LABEL[s])} at={STEPS.indexOf(order.status)} />)}
-      {order.status !== "CANCELLED" && !bill && <Dishes people={order.people} items={order.items} />}
-      {live && order.can_cancel && <button className="plain" onClick={() => onCancelOrder(order.order_id)}>Cancel order</button>}
-    </section>
+  const tickets = (
+    <>
+      {live.length > 1 && <h2 className="several">{live.length} orders on the way</h2>}
+      {[...live, ...orders.filter((o) => !live.includes(o))].map((o) => (
+        <Ticket key={o.order_id} order={o} brief={orders.length > 1 || !!bill} onCancel={onCancelOrder} />
+      ))}
+    </>
   );
 
   return (
     <aside className={open ? "side open" : "side"} aria-label="Your order">
       <button className="plain sheet-close" onClick={onClose}>Back to chat</button>
-      {!bill && ticket}
-      {(bill || !live) && (
+      {!bill && tickets}
+      {(bill || !live.length) && (
         <section className="bill">
           <h3>{preview ? "Ready when you are" : "Your order"}</h3>
           {!bill ? (
@@ -188,7 +202,7 @@ export default function CartPanel({ cart, unchecked, preview, order, busy, open,
         </section>
       )}
       <Limits limits={limits} unchecked={unchecked} />
-      {bill && ticket}
+      {bill && tickets}
     </aside>
   );
 }

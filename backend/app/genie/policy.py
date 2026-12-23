@@ -83,6 +83,62 @@ def option_asked(text: str, options: list[dict]) -> int | None:
     return None
 
 
+_TWO = (r"\b(?:both|dono|(?:two|2|second|do|doosr[aei]|dusr[aei]) (?:restaurants?|places?|kitchens?|hotels?|jagah)|extra(?= (?:fee|fare|charge|cost|money|paisa|₹?\d+)|$))")
+_ONE_PLACE_RE = re.compile(
+    r"\b(?:only|just|single|same|one|1|sirf|ek|ek hi)\s+(?:\w+\s+)?(?:restaurant|place|kitchen|hotel|jagah)\b"
+    rf"|\b(?:no|not|dont|do not|without|avoid|bina|nahi+n?|mat)\b.*{_TWO}|{_TWO}.*\b(?:nahi+n?|mat)\b"
+    r"|(?:एक ही|(?:सिर्फ़|सिर्फ|केवल) एक) (?:रेस्टोरेंट|जगह)|(?:दोनों|दूसर[ाेी]).*(?:नहीं|मत)")
+_BOTH_RE = re.compile(rf"(?:(?:{'|'.join([*_YES, *_AROUND])}|keep|rakho|from|se|restaurants?|both|dono|दोनों|रखो|से) ?)*")
+_ONLY_FILLER = set("only just sirf from se the one order keep take with go ok okay yes haan please pls i want ill have then it and no nahi first second "
+                   "pehla doosra wala restaurant karo kar do rakho mangwao chahiye theek hai सिर्फ़ सिर्फ से रखो केवल".split())
+
+
+def both_is_yes(text: str) -> str:
+    """"Shall I order from both?" is answered with "yes, both", "from both" or "dono se": there, "both" is the yes."""
+    return re.sub(r"\b(?:from |with )?(?:both|dono)\b(?: (?:of them|restaurants?|places?))?(?: se\b)?(?: (?:is|are) (?:fine|ok|okay|good))?"
+                  r"|दोनों(?: रेस्टोरेंट)?(?: से)?", "yes", text, flags=re.I)
+
+
+def one_restaurant_only(text: str) -> bool:
+    """"Only one restaurant please", "no second restaurant", "I don't want to pay extra": said about an order from two."""
+    return bool(_ONE_PLACE_RE.search(_norm(text)))
+
+
+def restaurant_chosen(text: str, names: list[str], asked: bool) -> str | None:
+    """Which of the two restaurants this message settles for, if that is all it says. "both" for both.
+    `asked`: Genie has just listed them, so "the second one" is a restaurant and not an option of the plan."""
+    t = _norm(text)
+    if re.search(r"\b(?:both|dono)\b|दोनों", t) and _BOTH_RE.fullmatch(t + " "):
+        return "both"
+    here = [n for n in names if re.search(rf"\b{re.escape(_norm(n))}\b", t)]
+    if len(here) == 1:
+        return here[0] if set(t.replace(_norm(here[0]), " ").split()) <= _ONLY_FILLER else None
+    m = _NTH_RE.fullmatch(t) if asked else None
+    return names[_NTH[m["b"]] - 1] if m and m["b"] and _NTH[m["b"]] <= len(names) else None
+
+
+# A small backup model sometimes thinks aloud in its reply: "Let's check `plan_order` again... Let's explain this to the user politely."
+# Tool names and "the user" are never said to the user, so they give such sentences away.
+_THINKING_RE = re.compile(r"\b[a-z]+(?:_[a-z]+)+\b|\bthe user\b", re.I)
+_SENTENCE_RE = re.compile(r"\n+|(?<=[.!?।])[\"'”’)*]*\s*(?=[^\s\w.,;:!?]|[A-Z\u0900-\u097F\s]|$)")
+
+
+def spoken(reply: str) -> str:
+    """The part of a model's reply that is meant for the user."""
+    reply = re.sub(r"<think(?:ing)?>.*?(?:</think(?:ing)?>|$)", "", reply or "", flags=re.S | re.I)
+    if not _THINKING_RE.search(reply):
+        return reply.strip()
+    parts, start = [], 0
+    for m in _SENTENCE_RE.finditer(reply):
+        if m.end() > start:
+            parts.append((start, m.end()))
+            start = m.end()
+    parts.append((start, len(reply)))
+    last = max(i for i, (a, b) in enumerate(parts) if _THINKING_RE.search(reply[a:b]))
+    answer = reply[parts[last][1]:].strip()          # the thoughts come first, then the answer
+    return answer if len(answer) >= 40 else "".join(reply[a:b] for a, b in parts if not _THINKING_RE.search(reply[a:b])).strip()
+
+
 def asks_to_cancel(text: str) -> bool:
     return bool(_CANCEL_RE.search(text or ""))
 

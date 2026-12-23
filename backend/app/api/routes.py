@@ -6,6 +6,7 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
@@ -206,6 +207,38 @@ def list_orders(user: User = Depends(current_user), db: Session = DbSession):
     return orders.list_orders(db, user)
 
 
+def _changes(o: OrderOut) -> tuple:
+    return o.status, o.minutes_remaining, *(k.status for k in o.kitchens)
+
+
+@router.get("/orders/events", tags=["orders"])
+async def all_order_events(user: User = Depends(current_user), db: Session = DbSession):
+    """Server-Sent Events for every order still on its way, over one connection. Pushes an order each time its status, one of its
+    kitchens or its minutes change, picks up orders placed meanwhile, and ends when everything has arrived."""
+    user_id = user.id
+    db.commit()  # don't hold a transaction open for the life of the stream
+
+    def look(seen: set[str]) -> list[OrderOut]:
+        with session_scope() as db:
+            return orders.live(db, db.get(User, user_id), seen)
+
+    async def stream():
+        last: dict[str, tuple] = {}
+        for _ in range(60 * 30):  # hard stop after ~1 hour
+            now = await run_in_threadpool(look, set(last))
+            news = [o for o in now if last.get(o.order_id) != _changes(o)]
+            for o in news:
+                yield f"event: order\ndata: {o.model_dump_json()}\n\n"
+            last = {o.order_id: _changes(o) for o in now if o.status not in orders.FINAL}
+            if not last:
+                break
+            if not news:
+                yield ": keep-alive\n\n"
+            await asyncio.sleep(2)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @router.get("/orders/{order_id}", response_model=OrderOut, tags=["orders"])
 def track_order(order_id: str, user: User = Depends(current_user), db: Session = DbSession):
     return orders.track(db, user, order_id)
@@ -229,12 +262,12 @@ async def order_events(order_id: str, user: User = Depends(current_user), db: Se
         for _ in range(60 * 30):  # hard stop after ~1 hour
             with session_scope() as db:
                 o = orders.track(db, db.get(User, user_id), order_id)
-            if (now := (o.status, o.minutes_remaining, *(k.status for k in o.kitchens))) != last:
+            if (now := _changes(o)) != last:
                 last = now
                 yield f"event: order\ndata: {o.model_dump_json()}\n\n"
             else:
                 yield ": keep-alive\n\n"
-            if o.status in ("DELIVERED", "CANCELLED"):
+            if o.status in orders.FINAL:
                 break
             await asyncio.sleep(2)
 

@@ -6,6 +6,7 @@ import pytest
 
 from app.db import session_scope
 from app.genie.agent import named_wants, whole_order
+from app.genie.policy import spoken
 from app.models import Order, User
 from app.schemas import PlanPersonIn, PlanWantIn
 from app.services import cart, orders, planner
@@ -180,3 +181,77 @@ def test_one_restaurant_has_no_kitchen_list(make_user):
         p = orders.preview(db, u)
         o = orders.place(db, u, p.confirmation_id)
         assert not o.kitchens and o.eta_minutes == db.get(Order, o.order_id).prep_minutes + db.get(Order, o.order_id).travel_minutes
+
+
+# ------------------------------------------------------------------ "Shall I order from both?" has more answers than yes
+LEAK = """Ah, Tadka Cafe 73 doesn't have Hakka noodles. Let's check other restaurants or use `plan_order` to see if there's any restaurant with *both*.
+Wait, let's check `plan_order` results again. So no single restaurant serves both items. Let's explain this to the user politely.\
+No single restaurant serves both Butter Chicken and Hakka Noodles. Would you like just one of them?"""
+
+
+def two_restaurants(make_user, *then, budget=5000):
+    uid = make_user(diet="nonveg", city="Bengaluru", budget=budget)
+    genie = _genie(call("plan_order", {"wants": [{"dish": "butter chicken"}, {"dish": "hakka noodles"}]}), *then)
+    ev = run_turn(genie, uid, "butter chicken and hakka noodles")
+    assert "Shall I order from both?" in reply(ev)
+    return uid, genie, ev[0]["id"], last_preview(ev)
+
+
+@pytest.mark.parametrize("answer", ["yes, both", "from both", "yes order from both restaurants", "haan dono se", "both are fine"])
+def test_both_is_a_yes_to_shall_i_order_from_both(live_server, make_user, answer):
+    uid, genie, conv, _ = two_restaurants(make_user)
+    assert len(placed(run_turn(genie, uid, answer, conv))[0]["kitchens"]) == 2
+
+
+@pytest.mark.parametrize("answer", ["no", "no, only one restaurant please", "I don't want to pay extra", "ek hi restaurant se"])
+def test_not_two_restaurants_gets_a_clear_choice(live_server, make_user, answer):
+    """23 Dec, live: "no, only one restaurant please" got the backup model's own thoughts and no answer."""
+    uid, genie, conv, before = two_restaurants(make_user)
+    ev = run_turn(genie, uid, answer, conv)
+    names = [r["name"] for r in before["restaurants"]]
+    assert all(f"• **{n}**: " in reply(ev) for n in names) and len([e for e in ev if e["type"] == "message"][0]["quick_replies"]) == 3
+    assert not placed(run_turn(genie, uid, "keep both", conv))                    # chosen, not confirmed: the order is shown again
+    assert len(placed(run_turn(genie, uid, "yes", conv))[0]["kitchens"]) == 2
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_only_one_of_the_two(live_server, make_user, which):
+    uid, genie, conv, before = two_restaurants(make_user)
+    run_turn(genie, uid, "no, just one restaurant", conv)
+    name = before["restaurants"][which]["name"]
+    ev = run_turn(genie, uid, f"Only {name}", conv)
+    after = last_preview(ev)
+    assert after["restaurant_name"] == name and after["extra_fee"] == 0 and len(after["items"]) == 1
+    assert reply(ev).startswith(f"Only **{name}** then, so no extra fare.") and not placed(ev)
+    assert placed(run_turn(genie, uid, "yes", conv))[0]["total"] == after["total"]
+
+
+def test_in_a_group_nobody_goes_hungry_for_it(live_server, make_user):
+    uid = make_user(diet="nonveg", city="Bengaluru", budget=5000)
+    genie = _genie(call("plan_order", {"people": PEOPLE, "wants": WANTS}), say(ASKS))
+    first = run_turn(genie, uid, FIRST)
+    before = last_preview(run_turn(genie, uid, "For shyam hakka noodles", first[0]["id"]))
+    name = next(i["restaurant_name"] for i in before["items"] if "Hakka" in i["name"])
+    after = last_preview(run_turn(genie, uid, f"only {name} please", first[0]["id"]))
+    assert after["restaurant_name"] == name and all(p["dishes"] for p in after["people"]) and len(after["people"]) == 3
+    assert any("Hakka" in d for p in after["people"] if p["name"] == "Shyam" for d in p["dishes"])
+
+
+def test_option_2_is_still_an_option(live_server, make_user):
+    uid, genie, conv, before = two_restaurants(make_user)
+    after = last_preview(run_turn(genie, uid, "option 2", conv))
+    assert after["total"] != before["total"] and len(after["restaurants"]) == 2
+
+
+# ------------------------------------------------------------------ thinking aloud
+def test_the_models_thoughts_stay_out_of_the_chat(live_server, make_user):
+    uid = make_user(diet="nonveg", city="Bengaluru")
+    genie = _genie(say(LEAK), say("I should call get_menu for the user."), say("We have biryani and dosa today."))
+    ev = run_turn(genie, uid, "anything good?")
+    assert reply(ev) == "No single restaurant serves both Butter Chicken and Hakka Noodles. Would you like just one of them?"
+    assert reply(run_turn(genie, uid, "what else?", ev[0]["id"])) == "We have biryani and dosa today."      # nothing but thoughts: asked once more
+
+
+@pytest.mark.parametrize("text", ["Your order is on its way! It arrives in 12 min.\n• **Dosa Co 25** 1.5 km away\nEnjoy.", "Kya aapko veg chahiye? Batao!", "₹40 extra.", ""])
+def test_ordinary_replies_are_left_alone(text):
+    assert spoken(text) == text

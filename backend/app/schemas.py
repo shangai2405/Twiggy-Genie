@@ -233,6 +233,14 @@ class KitchenView(BaseModel):
     timeline: list[KitchenStep]
 
 
+class OrderRef(BaseModel):
+    order_id: str
+    restaurant_name: str
+    status: OrderStatus
+    minutes_remaining: int
+    can_cancel: bool
+
+
 class OrderOut(BaseModel):
     order_id: str
     status: OrderStatus
@@ -253,6 +261,7 @@ class OrderOut(BaseModel):
     cancelled_at: datetime | None = None
     cancel_reason: str = ""
     deliver_to: Address
+    also_running: list[OrderRef] = Field(default_factory=list, description="The user's other orders still on their way. Tell them about these too")
 
 
 class OrderList(BaseModel):

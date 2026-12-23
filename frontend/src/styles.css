@@ -166,6 +166,7 @@ h1, h2, h3, h4 { font-family: var(--display); line-height: 1.1; margin: 0; }
 .limit.broken.hard .mark { background: var(--chilli); color: #fff; } .limit.broken.hard .what, .limit.broken.hard .why { color: var(--chilli); }
 .limit.broken.soft .mark, .limit.unknown .mark { background: var(--sun); color: #3c2b00; }
 
+.several { font: 700 1.2rem/1.2 var(--display); margin: 0 0 -6px 4px; }
 .ticket { background: var(--sun); color: #3c2b00; border-radius: 18px; padding: 18px 20px; }
 .ticket.delivered { background: #8fd8a0; color: #0c3d1e; } .ticket.cancelled { background: var(--wall-deep); color: var(--ink); }
 .ticket h3 { font-size: 1.35rem; font-weight: 800; } .ticket p { margin: 3px 0 0; }

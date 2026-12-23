@@ -222,6 +222,29 @@ def _preview_text(p: dict, lang: str = "en") -> str:
                       say(lang, "reply_two" if p.get("extra_fee") else "reply")])
 
 
+def _also(running: list[dict], lang: str) -> str:
+    """The user's other orders on their way: "Still on the way too: **Dosa Co 25** (~12 min)."."""
+    each = [f"**{o['restaurant_name']}** ({say(lang, 'min', n=o['minutes_remaining'])})" for o in running]
+    return say(lang, "others", what=", ".join(each)) if each else ""
+
+
+def _by_restaurant(cart: list[dict]) -> dict[str, list[dict]]:
+    """The cart's lines under the restaurant each comes from. cart: [{"id", "name", "people", "restaurant"}]"""
+    out: dict[str, list[dict]] = {}
+    for line in cart:
+        out.setdefault(line.get("restaurant") or "", []).append(line)
+    return out
+
+
+def _which_restaurant(two: dict[str, list[dict]], lang: str) -> tuple[str, dict]:
+    """They don't want two restaurants, and no single one has it all (or there wouldn't be two): what each has, and which it should be."""
+    def dish(line: dict) -> str:
+        return line["name"] + (f" ({for_whom(lang, line['people'])})" if line["people"] else "")
+    lines = [f"• **{name}**: {', '.join(map(dish, lines))}" for name, lines in two.items()]
+    return "\n".join([say(lang, "one", fee=get_settings().extra_restaurant_fee), *lines, say(lang, "which")]), \
+        {"quick_replies": [*(say(lang, "only_b", a=name) for name in two), say(lang, "both_b")]}
+
+
 def _ack_question(pending: dict, budget: int, threshold: int, lang: str = "en") -> str:
     reasons = [say(lang, "past", q=q) for q in pending.get("exceeds", [])]
     if "HIGH_VALUE" in pending["required_acks"]:
@@ -321,7 +344,10 @@ class Genie:
             budget = user.default_budget
 
         pending = state.get("pending")
-        reply_kind = policy.classify_reply(text)
+        two = _by_restaurant(state.get("cart") or []) if state.get("two") else {}
+        choosing = state.pop("choosing", False)        # Genie asked which of the two restaurants it should be
+        reply_kind = policy.classify_reply(policy.both_is_yes(text) if two and not choosing else text)
+        chosen = policy.restaurant_chosen(text, list(two), choosing) if len(two) == 2 and reply_kind == "other" else None
         lang = state["lang"] = language(text, state.get("lang", "en"))
         # Genie asked something else after the preview ("want something milder?"), so a bare "yes" may be the answer to that.
         unclear_yes = bool(pending and reply_kind == "affirm" and pending.get("asked_since") and not policy.means_the_order(text))
@@ -355,6 +381,7 @@ class Genie:
                     state["limits"] = state["plan"] = state["request_texts"] = state["cart"] = state["people"] = state["two"] = None
                     state["last_order_id"] = data["order_id"]
                     msg = say(lang, "placed", id=data["order_id"], r=data["restaurant_name"], t=data["total"], eta=data["eta_minutes"])
+                    msg = f"{msg} {_also(data['also_running'], lang)}".strip()
                     new_msgs.append({"role": "assistant", "content": msg, "ui": {"order": data}})
                     yield {"type": "order", "order": data}
                     yield {"type": "cart", "cart": {"is_empty": True, "items": [], "total": 0, "item_count": 0, "warnings": []}}
@@ -368,10 +395,15 @@ class Genie:
 
             if pending and reply_kind == "deny":
                 state["pending"] = None
-                msg = say(lang, "declined")
-                new_msgs.append({"role": "assistant", "content": msg})
+                msg, ui = say(lang, "declined"), {}
+                if len(two) == 2:       # "no" to "shall I order from both?" may well mean "from one"
+                    which, ui = _which_restaurant(two, lang)
+                    msg, state["choosing"] = f"{msg} {which}", True
+                else:
+                    msg += " " + say(lang, "change_q")
+                new_msgs.append({"role": "assistant", "content": msg, "ui": ui})
                 self._save(conv_id, state, new_msgs)
-                yield {"type": "message", "text": msg}
+                yield {"type": "message", "text": msg, **ui}
                 yield done({"gate": "declined"})
                 return
 
@@ -416,6 +448,7 @@ class Genie:
             stop = nudged = corrected = cart_changed = False
             per_person = any(u.endswith("per person") for u in parsed.unchecked)
             hits: list[dict] = []        # safe dishes found this turn
+            running: list[dict] = []     # "where is my order?" with more than one on its way
             mismatches = 0
 
             def show_preview(data: dict, lead: str = "") -> tuple[str, dict]:
@@ -434,16 +467,23 @@ class Genie:
                 return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data, lang), \
                     {"preview": data, "quick_replies": [say(lang, "yes"), say(lang, "change")]}
 
-            async def take_option(option: int, out: dict):
+            async def by_code(name: str, args: dict, out: dict):
+                """One tool call that code decides on. The user sees it like the LLM's own."""
+                nonlocal tool_calls
+                call_id = _new_id("t_")
+                yield {"type": "tool_call", "id": call_id, "name": name, "args": args, "by": "code"}
+                ok, data = out["result"] = await mcp.call(name, args)
+                tool_calls += 1
+                yield {"type": "tool_result", "id": call_id, "name": name, "ok": ok, "summary": _summarize(name, ok, data), "data": data if ok else None}
+
+            async def take_option(option: int, out: dict, lead: str = ""):
                 """Cart and preview for one option of the plan, by code. The preview is where the user decides."""
-                nonlocal tool_calls, cart_changed
+                nonlocal cart_changed
                 plan = state["plan"]
                 for step, step_args in (("use_plan", {"plan_id": plan["plan_id"], "option": option}), ("preview_order", {})):
-                    call_id = _new_id("t_")
-                    yield {"type": "tool_call", "id": call_id, "name": step, "args": step_args, "by": "code"}
-                    ok, data = await mcp.call(step, step_args)
-                    tool_calls += 1
-                    yield {"type": "tool_result", "id": call_id, "name": step, "ok": ok, "summary": _summarize(step, ok, data), "data": data if ok else None}
+                    async for event in by_code(step, step_args, out):
+                        yield event
+                    ok, data = out["result"]
                     if not ok:
                         out["error"] = str(data)
                         return
@@ -454,28 +494,26 @@ class Genie:
                 plan["chosen"] = option
                 yield {"type": "plan", "plan": plan}
                 yield {"type": "preview", "preview": data}
-                text_out, ui_out = show_preview(data, _plan_lead(plan, plan["options"][option - 1], lang))
+                text_out, ui_out = show_preview(data, lead or _plan_lead(plan, plan["options"][option - 1], lang))
                 others = [f"Option {o['option']}" for o in plan["options"] if o["option"] != option]
                 out["text"], out["ui"] = text_out, {**ui_out, "quick_replies": [say(lang, "yes"), *others, say(lang, "change")][:4]}
 
             def remember(cart: dict) -> None:
-                state["cart"] = [{"name": i["name"], "people": i.get("for_people", [])} for i in cart.get("items", [])]
+                state["cart"] = [{"id": i["dish_id"], "name": i["name"], "people": i.get("for_people", []), "restaurant": i.get("restaurant_name", "")}
+                                 for i in cart.get("items", [])]
                 state["people"] = [p["name"] for p in cart.get("people", [])]
 
             async def add_by_code(out: dict, reply: str):
                 """They named a dish, and the LLM would rather ask than add it (typically because the cart's restaurant doesn't have it).
                 Plan it by code: from the same restaurant if it can, from a second one if it can't. The preview asks them."""
-                nonlocal tool_calls
                 cart, people = state.get("cart") or [], state.get("people") or []
                 wants = [w for w in named_wants(text, people) if not _has(cart, w["dish"])]
                 if cart_changed or not wants or not (cart or len(wants) > 1) or not ("?" in reply or _EXPLAINS_RE.search(reply)):
                     return
-                args = {"wants": wants, **({"keep_cart": True} if cart and not _INSTEAD_RE.search(text) else {})}
-                call_id = _new_id("t_")
-                yield {"type": "tool_call", "id": call_id, "name": "plan_order", "args": args, "by": "code"}
-                ok, data = await mcp.call("plan_order", {**args, "user_request": " . ".join(state["request_texts"])[-1000:]})
-                tool_calls += 1
-                yield {"type": "tool_result", "id": call_id, "name": "plan_order", "ok": ok, "summary": _summarize("plan_order", ok, data), "data": data if ok else None}
+                args = {"wants": wants, **({"keep_cart": True} if cart and not _INSTEAD_RE.search(text) else {}), "user_request": " . ".join(state["request_texts"])[-1000:]}
+                async for event in by_code("plan_order", args, out):
+                    yield event
+                ok, data = out["result"]
                 if not ok or not data["options"] or data["not_found"]:       # nothing better to offer than what the LLM said
                     return
                 before, state["plan"] = state.get("plan"), {k: data[k] for k in PLAN_KEYS}
@@ -484,23 +522,58 @@ class Genie:
                 if not out.get("text"):
                     state["plan"] = before
 
-            asked_option = policy.option_asked(text, state["plan"]["options"]) if state.get("plan") else None
+            async def keep_only(name: str, out: dict):
+                """One of the two restaurants after all: the other one's dishes go. In a group, whoever loses theirs gets one from here."""
+                nonlocal cart_changed
+                lead = say(lang, "only", a=name)
+                for line in (x for r, lines in two.items() if r != name for x in lines):
+                    async for event in by_code("remove_from_cart", {"dish_id": line["id"]}, out):
+                        yield event
+                    if out["result"][0]:
+                        cart_changed = True
+                        remember(out["result"][1])
+                        yield {"type": "cart", "cart": out["result"][1]}
+                state["plan"] = None
+                if state.get("people"):
+                    async for event in by_code("plan_order", {"keep_cart": True}, out):
+                        yield event
+                    ok, data = out["result"]
+                    if ok and data["options"] and len(data["options"][0]["restaurants"]) == 1:
+                        state["plan"] = {k: data[k] for k in PLAN_KEYS}
+                        async for event in take_option(1, out, lead):
+                            yield event
+                if not out.get("text"):
+                    async for event in by_code("preview_order", {}, out):
+                        yield event
+                    ok, data = out["result"]
+                    if ok:
+                        yield {"type": "preview", "preview": data}
+                        out["text"], out["ui"] = show_preview(data, lead)
+
+            asked_option = policy.option_asked(text, state["plan"]["options"]) if state.get("plan") and not chosen else None
             if asked_option:
                 out: dict = {}
                 async for event in take_option(asked_option, out):
                     yield event
                 final_text, stop = out.get("text") or f"I couldn't use that option: {out.get('error')}", True
                 ui = out.get("ui") or ui
-            elif unclear_yes:       # show the order once more: a second yes is cheaper than a wrong order
-                call_id = _new_id("t_")
-                yield {"type": "tool_call", "id": call_id, "name": "preview_order", "args": {}, "by": "code"}
-                ok, data = await mcp.call("preview_order", {"override_constraints": True} if pending.get("exceeds") else {})
-                tool_calls += 1
-                yield {"type": "tool_result", "id": call_id, "name": "preview_order", "ok": ok, "summary": _summarize("preview_order", ok, data), "data": data if ok else None}
+            elif chosen and chosen != "both":
+                out = {}
+                async for event in keep_only(chosen, out):
+                    yield event
+                final_text, ui, stop = out.get("text"), out.get("ui") or ui, bool(out.get("text"))
+            elif unclear_yes or chosen:       # show the order once more: a second yes is cheaper than a wrong order
+                out = {}
+                async for event in by_code("preview_order", {"override_constraints": True} if (pending or {}).get("exceeds") else {}, out):
+                    yield event
+                ok, data = out["result"]
                 if ok:
-                    final_text, ui = show_preview(data, say(lang, "again"))
+                    final_text, ui = show_preview(data, say(lang, "both" if chosen else "again"))
                     yield {"type": "preview", "preview": data}
                     stop = True
+            elif len(two) == 2 and policy.one_restaurant_only(text):
+                final_text, ui = _which_restaurant(two, lang)
+                state["choosing"] = stop = True
 
             for _step in range(0 if stop else self.s.genie_max_steps):
                 try:
@@ -512,11 +585,14 @@ class Genie:
                     messages = [messages[0]] + self._text_history(history, self.s.genie_history_messages) + [
                         {"role": "user", "content": text}]
                     msg = await self.llm.chat(messages, tools, usage)
+                msg["content"] = policy.spoken(msg.get("content")) or None
+                calls = msg.get("tool_calls") or []
+                if not calls and not msg["content"]:      # nothing, or nothing but thoughts
+                    break
                 messages.append(msg)
                 new_msgs.append(msg)
-                calls = msg.get("tool_calls") or []
                 if not calls:
-                    final_text = msg.get("content") or ""
+                    final_text = msg["content"]
                     done_by_code: dict = {}
                     async for event in add_by_code(done_by_code, final_text):
                         yield event
@@ -626,6 +702,7 @@ class Genie:
                         yield {"type": "preview", "preview": data}
                         stop = True
                     if ok and name in ("track_order", "cancel_order"):
+                        running = data["also_running"] if name == "track_order" and not args.get("order_id") else []
                         yield {"type": "order", "order": data}
                 if stop:
                     break
@@ -645,14 +722,16 @@ class Genie:
                 if not final_text:
                     try:
                         last = await self.llm.chat(messages + [{"role": "user", "content": WRAP_UP}], tools, usage, tool_choice="none")
-                        final_text = last.get("content")
+                        final_text = policy.spoken(last.get("content"))
                     except (BadRequestError, LLMUnavailable):
                         log.warning("no closing answer after %s steps", self.s.genie_max_steps)
                 final_text, stop = final_text or "Sorry, I couldn't finish that. Could you rephrase or narrow it down?", True
+            if untold := [o for o in running if o["restaurant_name"].split(" and ")[0] not in final_text]:
+                final_text = f"{final_text}\n\n{_also(untold, lang)}"
             if stop or new_msgs[-1].get("role") != "assistant" or new_msgs[-1].get("tool_calls"):
                 new_msgs.append({"role": "assistant", "content": final_text, "ui": ui})
             else:
-                new_msgs[-1]["ui"] = ui
+                new_msgs[-1].update(content=final_text, ui=ui)
             if state.get("pending") is pending and pending and "?" in final_text:
                 pending["asked_since"] = True
             self._save(conv_id, state, new_msgs)

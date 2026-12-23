@@ -11,21 +11,18 @@ import { speak } from "./voice";
 const FINAL = ["DELIVERED", "CANCELLED"];
 const DIET: Record<string, string> = { veg: "Vegetarian", jain: "Jain", eggetarian: "Eggetarian", nonveg: "Eats everything" };
 const SHORT: Record<string, string> = { veg: "Veg", jain: "Jain", eggetarian: "Egg", nonveg: "Non-veg" };
-const STATUS_TEXT: Record<string, string> = {
-  ACCEPTED: "✅ The restaurant accepted your order",
-  PREPARING: "👩‍🍳 Your food is being cooked",
-  OUT_FOR_DELIVERY: "🛵 Your food is on the way",
-  DELIVERED: "🎉 Delivered. Enjoy your meal!",
-  CANCELLED: "❌ Order cancelled",
-};
-const BOTH_TEXT: Record<string, string> = {
-  ACCEPTED: "✅ Both restaurants accepted your order",
-  PREPARING: "👩‍🍳 Both kitchens are cooking",
-  OUT_FOR_DELIVERY: "🛵 Your rider has everything and is on the way",
-};
-/** What to tell the user when an order moves on. With two restaurants, each one has its own news. */
+/** What to tell the user when an order moves on. It names the restaurant, because more than one order can be on its way.
+ *  With two restaurants in an order, each one has its own news. */
 function news(before: Order, now: Order): string | undefined {
-  if (now.status !== before.status) return (now.kitchens?.length ? BOTH_TEXT[now.status] : undefined) ?? STATUS_TEXT[now.status];
+  const who = now.restaurant_name, both = !!now.kitchens?.length;
+  if (now.status !== before.status)
+    return {
+      ACCEPTED: `✅ ${who} accepted your order`,
+      PREPARING: `👩‍🍳 ${who} ${both ? "are" : "is"} cooking your food`,
+      OUT_FOR_DELIVERY: both ? `🛵 Your rider has everything from ${who} and is on the way` : `🛵 Your food from ${who} is on the way`,
+      DELIVERED: `🎉 Your food from ${who} is here. Enjoy your meal!`,
+      CANCELLED: `❌ Your order from ${who} is cancelled`,
+    }[now.status];
   const moved = now.kitchens?.find((k, i) => k.status !== before.kitchens?.[i]?.status);
   const other = now.kitchens?.find((k) => k.id !== moved?.id);
   if (moved?.status === "READY") return `📦 ${moved.name} has packed your food`;
@@ -40,7 +37,7 @@ export default function App() {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [cart, setCart] = useState<Cart | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [order, setOrder] = useState<Order | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);          // on their way, newest first, and those that arrived since
   const [unchecked, setUnchecked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
@@ -48,8 +45,22 @@ export default function App() {
   const [petals, setPetals] = useState(0);         // marigold petals when an order is placed
   const [sheet, setSheet] = useState(false);       // on a phone the order opens as a sheet over the chat
   const conversationId = useRef<string | null>(null);
+  const known = useRef<Record<string, Order>>({});            // each order as last heard, to tell what is news
 
   const push = (it: ChatItem) => setItems((xs) => [...xs, it]);
+
+  /** The latest about an order, from Genie or the live connection. Several can be on their way at once. */
+  const heard = useCallback((o: Order) => {
+    const before = known.current[o.order_id];
+    known.current[o.order_id] = o;
+    setOrders((xs) => (xs.some((x) => x.order_id === o.order_id) ? xs.map((x) => (x.order_id === o.order_id ? o : x))
+      : [o, ...xs.filter((x) => !FINAL.includes(x.status))]));                       // a new order clears away the finished ones
+    const text = before && news(before, o);
+    if (text) push({ kind: "status", text });
+  }, []);
+  const catchUp = useCallback((list: Order[]) => {            // oldest first, so the newest ends up on top
+    [...list].reverse().filter((o) => known.current[o.order_id] || !FINAL.includes(o.status)).forEach(heard);
+  }, [heard]);
 
   const bootstrap = useCallback(async () => {
     try {
@@ -63,33 +74,34 @@ export default function App() {
       setCart(c);
       conversationId.current = conv.conversation_id;
       setItems(conv.messages.map((m) => (m.role === "user" ? { kind: "user", text: m.text } : { kind: "assistant", text: m.text })));
-      const active = orders.orders.find((o) => !FINAL.includes(o.status));
-      if (active) setOrder(active);
+      catchUp(orders.orders);
     } catch {
       setProfile(null);   // api() already forgets the token on a 401; anything else may work after a refresh
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [catchUp]);
 
   useEffect(() => {
     if (getToken()) bootstrap();
   }, [bootstrap]);
 
-  // G3: live order tracking pushed into the chat over SSE.
+  // G3: live order tracking pushed into the chat over SSE. One connection carries every order that is on its way.
+  const onTheWay = orders.filter((o) => !FINAL.includes(o.status));
+  const waiting = onTheWay.length > 0;
   useEffect(() => {
-    if (!order || FINAL.includes(order.status)) return;
+    if (!waiting) return;
     const ctrl = new AbortController();
-    let last = order;
-    streamSSE(`/api/orders/${order.order_id}/events`, { method: "GET" }, (o: Order) => {
-      setOrder(o);
-      const text = news(last, o);
-      last = o;
-      if (text) push({ kind: "status", text });
-    }, ctrl.signal).catch(() => {});
+    (async () => {
+      while (!ctrl.signal.aborted && getToken()) {
+        await streamSSE("/api/orders/events", { method: "GET" }, heard, ctrl.signal).catch(() => {});
+        await new Promise((r) => setTimeout(r, 2000));
+        if (!ctrl.signal.aborted) await refresh();            // it broke off: the server restarted, or the phone changed networks
+      }
+    })();
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [order?.order_id]);
+  }, [waiting]);
 
   async function send(text: string) {
     setBusy(true);
@@ -131,8 +143,8 @@ export default function App() {
             push({ kind: "plan", plan: e.plan });
             break;
           case "order":
-            if (e.order.status === "PLACED") setPetals((n) => n + 1);
-            setOrder(e.order);
+            if (e.order.status === "PLACED" && !known.current[e.order.order_id]) setPetals((n) => n + 1);
+            heard(e.order);
             setPreview(null);
             setUnchecked([]);
             break;
@@ -166,8 +178,7 @@ export default function App() {
       const [c, o] = await Promise.all([api<Cart>("/api/cart"), api<{ orders: Order[] }>("/api/orders")]);
       setCart(c);
       if (c.is_empty) setPreview(null);
-      const active = o.orders.find((x) => !FINAL.includes(x.status));
-      if (active) setOrder(active);
+      catchUp(o.orders);
     } catch {
       /* still offline: the message above says what to do */
     }
@@ -175,9 +186,7 @@ export default function App() {
 
   async function cancelOrder(id: string) {
     try {
-      const o = await api<Order>(`/api/orders/${id}/cancel`, { method: "POST", body: JSON.stringify({ reason: "Cancelled from app" }) });
-      setOrder(o);
-      push({ kind: "status", text: `${STATUS_TEXT.CANCELLED} · ${o.order_id}` });
+      heard(await api<Order>(`/api/orders/${id}/cancel`, { method: "POST", body: JSON.stringify({ reason: "Cancelled from app" }) }));
     } catch (e: any) {
       push({ kind: "error", text: e.message });
     }
@@ -191,14 +200,16 @@ export default function App() {
     setItems([]);
     setCart(null);
     setPreview(null);
-    setOrder(null);
+    setOrders([]);
+    known.current = {};
     setUnchecked([]);
     conversationId.current = null;
   }
 
-  const live = order && !FINAL.includes(order.status);
+  const soonest = Math.min(...onTheWay.map((o) => o.minutes_remaining));
   const bar = cart && !cart.is_empty ? { emoji: "🧾", text: `${cart.item_count} item${cart.item_count > 1 ? "s" : ""}, ₹${cart.total}`, go: "See your order" }
-    : live ? { emoji: "🛵", text: `Arriving in about ${order.minutes_remaining} min`, go: "Track it" } : null;
+    : onTheWay.length > 1 ? { emoji: "🛵", text: `${onTheWay.length} orders, first in about ${soonest} min`, go: "Track them" }
+    : waiting ? { emoji: "🛵", text: `Arriving in about ${soonest} min`, go: "Track it" } : null;
 
   if (loading) return <div className="loading"><span className="spinner" /></div>;
   if (!profile) return <AuthScreen onAuthed={() => { setLoading(true); bootstrap(); }} />;
@@ -229,7 +240,7 @@ export default function App() {
           </button>
         )} />
         {sheet && <div className="sheet-bg" onClick={() => setSheet(false)} />}
-        <CartPanel cart={cart} unchecked={unchecked} preview={preview} order={order} busy={busy} open={sheet} onClose={() => setSheet(false)}
+        <CartPanel cart={cart} unchecked={unchecked} preview={preview} orders={orders} busy={busy} open={sheet} onClose={() => setSheet(false)}
           onConfirm={() => { setSheet(false); send("Yes, place it"); }} onChange={() => { setSheet(false); send("I want to change something"); }} onCancelOrder={cancelOrder} />
       </div>
       {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} onLogout={logout} />}

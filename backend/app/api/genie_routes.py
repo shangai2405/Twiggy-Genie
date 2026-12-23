@@ -11,6 +11,7 @@ import re
 from functools import lru_cache
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -23,6 +24,7 @@ from app.genie.agent import Genie
 from app.genie.llm import LLM, LLMNotConfigured, LLMUnavailable
 from app.models import ChatMessage, Conversation, Dish, User
 from app.services.errors import DomainError
+from app.services.speech import has_voice
 
 log = logging.getLogger("twiggy.genie")
 
@@ -74,9 +76,11 @@ def _sse(event: dict) -> str:
 
 
 HEAR = """Write down what this person says to a food-ordering app in India, word for word.
-English words in English; Hindi in Latin letters, the way people type it in a chat ("mere liye ek masala dosa mangwa do").
+English words in English; Hindi in Latin letters, the way people type it in a chat ("kuch accha sa khana hai").
 Numbers as digits. Dishes they may name: {dishes}.
-Reply with their words only: no quotes, no notes, no translation. If nobody speaks, reply with exactly: NOTHING"""
+Reply with their words only: no quotes, no notes, no times, no translation.
+Never make up an order. If you can't make out any words, reply with exactly: NO_SPEECH"""
+_STAMP_RE = re.compile(r"^(?:\s*\[?00:\d\d\]?)+|(?:\[?00:\d\d\]?\s*)+$")       # some models add the time: "NO_SPEECH00:00"
 
 
 @lru_cache(maxsize=1)
@@ -95,8 +99,11 @@ async def transcribe(request: Request, user: User = Depends(current_user), db: S
         wav += chunk
         if len(wav) > limit:
             raise DomainError("RECORDING_TOO_LONG", f"Please keep it under {get_settings().voice_max_seconds} seconds.", http_status=413)
-    if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
-        raise DomainError("NOT_A_RECORDING", "Send the recording as a WAV file.", http_status=415)
+    try:
+        if not await run_in_threadpool(has_voice, bytes(wav)):
+            return {"text": ""}
+    except ValueError as e:
+        raise DomainError("NOT_A_RECORDING", "Send the recording as a 16 bit WAV file.", http_status=415) from e
     try:
         text = await LLM().transcribe(bytes(wav), HEAR.format(dishes=_dish_names()))
     except (LLMUnavailable, LLMNotConfigured) as e:
@@ -104,8 +111,8 @@ async def transcribe(request: Request, user: User = Depends(current_user), db: S
     except Exception as e:                                             # a bad key, or a provider without audio
         log.error("transcription failed: %s", _error_detail(e), exc_info=e)
         raise DomainError("VOICE_UNAVAILABLE", "Voice isn't working right now. Please type your message.", http_status=503) from e
-    text = " ".join(text.strip().strip('"“”').split())
-    return {"text": "" if text.upper().rstrip(".") == "NOTHING" else text[:500]}
+    text = " ".join(_STAMP_RE.sub("", text.strip()).strip('"“” ').split())
+    return {"text": "" if "NO_SPEECH" in text.upper() else text[:500]}
 
 
 @router.post("/chat")
