@@ -4,7 +4,9 @@ changing LLM_BASE_URL / LLM_MODEL).
 
 Free-tier models are often overloaded (429/503), so this module:
 - tries the models in LLM_MODEL + LLM_FALLBACK_MODELS one attempt each per round, moving to the
-  next model immediately instead of waiting on an overloaded one;
+  next model immediately when one says it is overloaded;
+- doesn't wait for a model that hangs: after LLM_HEDGE_SECONDS the next one is started alongside it
+  and the first answer wins;
 - remembers which model last answered and tries it first for a while ("sticky");
 - puts models that were just overloaded at the back of the line for a cooldown;
 - caps the total time one call may spend (LLM_CALL_BUDGET_SECONDS);
@@ -120,50 +122,86 @@ class LLM:
         self.models = model_list(self.s.llm_model, self.s.llm_fallback_models)
         self._no_reasoning: set[str] = set()
 
-    async def chat(self, messages: list[dict], tools: list[dict], usage: Usage) -> dict:
+    async def chat(self, messages: list[dict], tools: list[dict], usage: Usage, tool_choice: str = "auto") -> dict:
         """Returns the assistant message as a plain dict (round-trippable into the next request,
         which preserves provider extras such as Gemini thought signatures)."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.s.llm_call_budget_seconds
-        last_error: Exception | None = None
+        errors: list[Exception] = []
+        failed: set[asyncio.Task] = set()
         delay = 1.0
-        for round_no in range(self.s.llm_max_rounds):
-            for model in ordered_models(self.models):
-                if loop.time() >= deadline:
+        running: dict[asyncio.Task, tuple[str, float]] = {}    # attempt -> (model, started)
+
+        async def first_answer(wait_until: float, newest: asyncio.Task | None = None) -> dict | None:
+            """The first running attempt to succeed. None when time is up, all have failed, or the newest one has."""
+            while running and newest not in failed and (left := min(wait_until, deadline) - loop.time()) > 0:
+                done, _ = await asyncio.wait(running, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    running.pop(task)
+                    answer = task.result()          # raises on a real error, e.g. a bad API key
+                    if isinstance(answer, dict):
+                        return answer
+                    failed.add(task)
+                    errors.append(answer)
+            return None
+
+        try:
+            for round_no in range(self.s.llm_max_rounds):
+                for model in ordered_models(self.models):
+                    if loop.time() >= deadline:
+                        break
+                    if any(model == m for m, _ in running.values()):   # still thinking since the last round
+                        continue
+                    attempt = asyncio.create_task(self._attempt(model, messages, tools, usage, tool_choice))
+                    running[attempt] = (model, loop.time())
+                    if answer := await first_answer(loop.time() + self.s.llm_hedge_seconds, attempt):
+                        return answer
+                if round_no == self.s.llm_max_rounds - 1:
+                    if answer := await first_answer(deadline):
+                        return answer
                     break
-                try:
-                    return await self._call(model, messages, tools, usage)
-                except APIStatusError as e:
-                    usage.errors.append(f"{model}:{e.status_code}")
-                    if e.status_code in RETRYABLE:
-                        _record(model, f"overloaded ({e.status_code})")
-                        last_error = e
-                        continue
-                    if e.status_code in (400, 404) and model != self.models[0]:
-                        # A misconfigured fallback must not break the chat: skip it for good.
-                        _record(model, f"rejected ({e.status_code})")
-                        _BAD_MODELS.add(model)
-                        log.warning("fallback model %r rejected (%s): %s", model, e.status_code, e)
-                        continue
-                    _record(model, f"error ({e.status_code})")
-                    raise  # a real error on the primary (bad request, bad key): surface it
-                except (APITimeoutError, APIConnectionError) as e:
-                    usage.errors.append(f"{model}:{type(e).__name__}")
-                    _record(model, "timeout" if isinstance(e, APITimeoutError) else "unreachable")
-                    last_error = e
-            remaining = deadline - loop.time()
-            if remaining <= 0 or round_no == self.s.llm_max_rounds - 1:
-                break
-            await asyncio.sleep(min(delay + random.random(), max(0.0, remaining)))
-            delay = min(delay * 2, 6)
+                if deadline - loop.time() <= 0:
+                    break
+                pause = loop.time() + delay + random.random()
+                if answer := await first_answer(pause):
+                    return answer
+                await asyncio.sleep(max(0.0, min(pause, deadline) - loop.time()))
+                delay = min(delay * 2, 6)
+        finally:
+            for task, (model, started) in running.items():
+                task.cancel()
+                if loop.time() - started >= self.s.llm_hedge_seconds:
+                    _record(model, "slow")          # to the back of the line for a while
         raise LLMUnavailable(
             "All AI models are busy right now (the free tier is overloaded). Please try again in a minute."
-        ) from last_error
+        ) from (errors[-1] if errors else None)
 
-    async def _call(self, model: str, messages: list[dict], tools: list[dict], usage: Usage) -> dict:
+    async def _attempt(self, model: str, messages: list[dict], tools: list[dict], usage: Usage, tool_choice: str) -> dict | Exception:
+        """One try on one model. Returns the error instead of raising it when another model may do better."""
+        try:
+            return await self._call(model, messages, tools, usage, tool_choice)
+        except APIStatusError as e:
+            usage.errors.append(f"{model}:{e.status_code}")
+            if e.status_code in RETRYABLE:
+                _record(model, f"overloaded ({e.status_code})")
+                return e
+            if e.status_code in (400, 404) and model != self.models[0]:
+                # A misconfigured fallback must not break the chat: skip it for good.
+                _record(model, f"rejected ({e.status_code})")
+                _BAD_MODELS.add(model)
+                log.warning("fallback model %r rejected (%s): %s", model, e.status_code, e)
+                return e
+            _record(model, f"error ({e.status_code})")
+            raise  # a real error on the primary (bad request, bad key): surface it
+        except (APITimeoutError, APIConnectionError) as e:
+            usage.errors.append(f"{model}:{type(e).__name__}")
+            _record(model, "timeout" if isinstance(e, APITimeoutError) else "unreachable")
+            return e
+
+    async def _call(self, model: str, messages: list[dict], tools: list[dict], usage: Usage, tool_choice: str) -> dict:
         kwargs = dict(model=model, messages=messages, temperature=self.s.llm_temperature)
         if tools:
-            kwargs.update(tools=tools, tool_choice="auto")
+            kwargs.update(tools=tools, tool_choice=tool_choice)
         if self.s.llm_reasoning_effort and model not in self._no_reasoning:
             kwargs["reasoning_effort"] = self.s.llm_reasoning_effort
         t0 = asyncio.get_running_loop().time()

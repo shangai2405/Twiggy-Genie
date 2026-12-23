@@ -1,6 +1,7 @@
 """Genie's code-level gates, driven by a scripted fake LLM (no API key needed)."""
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -26,8 +27,9 @@ class FakeLLM:
         self.steps = list(steps)
         self.seen_tools: list[set[str]] = []
 
-    async def chat(self, messages, tools, usage):
+    async def chat(self, messages, tools, usage, tool_choice="auto"):
         self.seen_tools.append({t["function"]["name"] for t in tools})
+        self.tool_choice = tool_choice
         usage.llm_calls += 1
         usage.prompt_tokens += 100
         usage.completion_tokens += 10
@@ -320,6 +322,101 @@ def test_all_models_busy_fails_fast_with_clear_message(monkeypatch):
     with pytest.raises(LLMUnavailable, match="busy"):
         asyncio.run(llm.chat([{"role": "user", "content": "hi"}], [], Usage()))
     assert tried == ["a", "b", "a", "b"]  # one attempt per model per round, no long waits
+
+
+def _llm_with(monkeypatch, behaviour: dict):
+    """An LLM over fake models. behaviour: model -> seconds to answer, or an HTTP status to fail with right away."""
+    import httpx
+    from openai import APIStatusError
+
+    from app.config import get_settings
+    from app.genie.llm import LLM
+
+    names = list(behaviour)
+    llm = LLM(get_settings().model_copy(update={"llm_api_key": "x", "llm_reasoning_effort": "", "llm_hedge_seconds": 0.1,
+                                                "llm_model": names[0], "llm_fallback_models": ",".join(names[1:])}))
+    started = []
+
+    async def create(**kw):
+        model = kw["model"]
+        started.append(model)
+        if behaviour[model] >= 100:
+            raise APIStatusError("no", response=httpx.Response(behaviour[model], request=httpx.Request("POST", "https://x")), body=None)
+        await asyncio.sleep(behaviour[model])
+        message = type("M", (), {"model_dump": lambda self, exclude_none=True: {"content": model}})()
+        return type("R", (), {"usage": None, "choices": [type("C", (), {"message": message})()]})()
+
+    monkeypatch.setattr(llm.client.chat.completions, "create", create)
+
+    def ask():
+        from app.genie.llm import Usage
+        started.clear()
+        t0 = time.perf_counter()
+        return asyncio.run(llm.chat([], [], Usage()))["content"], list(started), time.perf_counter() - t0
+    return ask
+
+
+def test_a_hung_model_does_not_hold_up_the_reply(monkeypatch):
+    """23 Dec evening: gemini-3.8-flash accepted requests and never answered, so each step cost a 25 s timeout."""
+    ask = _llm_with(monkeypatch, {"hung": 30, "good": 0.01})
+    answer, started, seconds = ask()
+    assert answer == "good" and started == ["hung", "good"] and seconds < 1
+    assert ask()[:2] == ("good", ["good"])                      # and the next step doesn't start with the hung one
+
+
+def test_overloaded_models_are_skipped_without_waiting(monkeypatch):
+    answer, started, seconds = _llm_with(monkeypatch, {"hung": 30, "busy": 503, "busier": 429, "good": 0.01})()
+    assert answer == "good" and len(started) == 4 and seconds < 0.25    # one wait for "hung", none for the busy ones
+
+
+def test_a_slow_answer_still_counts(monkeypatch):
+    ask = _llm_with(monkeypatch, {"slow": 0.2, "slower": 5})
+    assert ask()[:2] == ("slow", ["slow", "slower"])
+    assert ask()[1][0] == "slow"
+
+
+def test_a_bad_key_is_reported_not_retried(monkeypatch):
+    from openai import APIStatusError
+    with pytest.raises(APIStatusError):
+        _llm_with(monkeypatch, {"main": 401, "good": 0.01})()
+
+
+def test_a_swap_is_never_silent(live_server, make_user):
+    """23 Dec, intent 24: asked for Chinese (soy allergy), got a biryani preview without a word about it."""
+    def ask(text, query, lead=None, **profile):
+        preview = lambda m, t: {**call("preview_order", {}, "c3")(m, t), **({"content": lead} if lead else {})}
+        genie = Genie(llm=FakeLLM([call("search_restaurants", {"query": query}), add_first(), preview]))
+        return reply(run_turn(genie, make_user(budget=2000, **{"diet": "veg", "city": "Chennai", **profile}), text))
+    assert ask("chinese food, I am allergic to soy", "paneer", allergens=["soy"]).startswith("I couldn't find any “chinese”")
+    explained = ask("chinese food, I am allergic to soy", "paneer", "All the Chinese here has soy, so here's paneer instead.", allergens=["soy"])
+    assert "I couldn't find" not in explained
+    for text, query in (("yaar ek dosa bhej do office mein", "dosa"), ("masala dosas please bro", "masala dosa"), ("something spicy lol", "")):
+        assert ask(text, query, city="Bengaluru").startswith("Here's your order"), text
+
+
+# ------------------------------------------------------------------ running out of steps
+def _short_genie(steps, max_steps=2):
+    genie = Genie(llm=FakeLLM(steps))
+    genie.s = genie.s.model_copy(update={"genie_max_steps": max_steps})
+    return genie
+
+
+def test_out_of_steps_with_a_filled_cart_still_previews(live_server, make_user):
+    """23 Dec, intent 15: eight steps of searching, a dish added in the last one, then "I couldn't finish that"."""
+    uid = make_user(diet="veg", city="Bengaluru", budget=2000)
+    genie = _short_genie([call("search_restaurants", {"query": "dosa"}), add_first()])
+    ev = run_turn(genie, uid, "a dosa")
+    assert "Reply **yes**" in reply(ev) and [e for e in ev if e["type"] == "preview"]
+    ev = run_turn(genie, uid, "yes", ev[0]["id"])
+    assert [e for e in ev if e["type"] == "order" and e["order"]["status"] == "PLACED"]
+
+
+@pytest.mark.parametrize("steps", [[call("search_restaurants", {"query": "biryani"}), call("search_restaurants", {"query": "rice"}, "c2")], [say("")]])
+def test_out_of_steps_or_an_empty_reply_ends_with_an_answer(live_server, make_user, steps):
+    uid = make_user(diet="nonveg", city="Delhi")
+    genie = _short_genie([*steps, say("Delhi has no biryani. How about Butter Chicken?")])
+    ev = run_turn(genie, uid, "chicken biryani for two")
+    assert reply(ev).startswith("Delhi has no biryani") and genie.llm.tool_choice == "none"
 
 
 # ------------------------------------------------------------------ the intent ledger inside Genie

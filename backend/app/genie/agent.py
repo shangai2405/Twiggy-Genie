@@ -13,9 +13,11 @@ never be left to a model:
 """
 import json
 import logging
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator
+from functools import lru_cache
 from typing import Any
 
 from openai import BadRequestError
@@ -24,10 +26,10 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.db import session_scope
 from app.genie import policy
-from app.genie.llm import LLM, Usage
+from app.genie.llm import LLM, LLMUnavailable, Usage
 from app.genie.mcp_client import TwiggyMCP
 from app.genie.prompts import ASK_USER_TOOL, limits_note, render_system
-from app.models import ChatMessage, Conversation, User, utcnow
+from app.models import ChatMessage, Conversation, Dish, Restaurant, User, utcnow
 from app.services import intent
 
 log = logging.getLogger("twiggy.genie")
@@ -45,6 +47,11 @@ def _new_id(prefix: str) -> str:
 def _trim(data: Any, limit: int = MAX_TOOL_TEXT) -> str:
     text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, default=str)
     return text if len(text) <= limit else text[:limit] + "...(truncated)"
+
+
+_EXPLAINS_RE = re.compile(r"\b(?:no|not|none|\w+n['’]t|cannot|unfortunately|sorry|instead|alternative|unavailable|nahi|nahin)\b", re.I)
+WRAP_UP = ("(From the app, not the user) Don't call any more tools. In one or two sentences, tell the user what you found, or that what "
+           "they asked for isn't available, and offer one concrete option.")
 
 
 def _pick(row: dict, *keys: str) -> dict:
@@ -108,6 +115,26 @@ def _hits(search: dict) -> list[dict]:
 def _exceeded(preview: dict) -> list[dict]:
     """Limits from the user's words that this (overridden) preview goes past."""
     return [c for c in preview.get("constraints", []) if c["status"] == "broken" and c["strength"] == "hard" and c["source"] != "profile"]
+
+
+# Foods people ask for that aren't on Twiggy at all, so "is it a food word?" can't be answered from the menu alone.
+_OTHER_FOODS = ("pizza burger pasta sushi momo sandwich shawarma taco fries soup coffee tea chai juice coke cola naan roti bread "
+                "chips popcorn pav vadapav poha maggi ramen waffle pancake croissant steak kebab").split()
+
+
+@lru_cache(maxsize=1)
+def _menu_words() -> str:
+    with session_scope() as db:
+        return " ".join([*db.scalars(select(Dish.name).distinct()), *db.scalars(select(Restaurant.cuisine).distinct()), *_OTHER_FOODS]).lower()
+
+
+def _missing_food(named: list[str], preview: dict) -> list[str]:
+    """Food the user named that isn't in this order. Words that aren't food ("yaar", "office") are ignored."""
+    with session_scope() as db:
+        cuisine = db.get(Restaurant, preview["restaurant_id"]).cuisine
+    have = " ".join([cuisine, preview["restaurant_name"], *(i["name"] for i in preview["items"])]).lower()
+    stems = {w: w[:-1] if w.endswith("s") and len(w) > 4 else w for w in named}
+    return [w for w, stem in stems.items() if re.search(rf"\b{re.escape(stem)}s?\b", _menu_words()) and stem not in have]
 
 
 def _preview_text(p: dict) -> str:
@@ -317,6 +344,10 @@ class Genie:
                                     "exceeds": [c["quote"] for c in _exceeded(data)],
                                     "ack_asked": False, "acks_confirmed": False}
                 state["clarify_used"] = False
+                # Intent 24 on 23 Dec asked for Chinese and got a biryani preview without a word about it.
+                missing = [] if parsed.is_followup or _EXPLAINS_RE.search(lead) else _missing_food(parsed.food_words, data)
+                if missing:
+                    lead = f"I couldn't find any “{' '.join(missing)}” that fits your request and profile, so this is an alternative. {lead}"
                 return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data), \
                     {"preview": data, "quick_replies": ["Yes, place it", "Change something"]}
 
@@ -411,8 +442,26 @@ class Genie:
                         yield {"type": "order", "order": data}
                 if stop:
                     break
-            if final_text is None:
-                final_text = "Sorry, I couldn't finish that. Could you rephrase or narrow it down?"
+            if not final_text:      # out of steps, or an empty reply: still leave the user with something useful
+                if new_msgs[-1].get("role") == "assistant" and not new_msgs[-1].get("tool_calls"):
+                    new_msgs.pop()
+                if cart_changed:    # the cart is filled, so what's missing is the preview
+                    call_id = _new_id("t_")
+                    yield {"type": "tool_call", "id": call_id, "name": "preview_order", "args": {}, "by": "code"}
+                    ok, data = await mcp.call("preview_order", {})
+                    tool_calls += 1
+                    yield {"type": "tool_result", "id": call_id, "name": "preview_order", "ok": ok,
+                           "summary": _summarize("preview_order", ok, data), "data": data if ok else None}
+                    if ok:
+                        final_text, ui = show_preview(data)
+                        yield {"type": "preview", "preview": data}
+                if not final_text:
+                    try:
+                        last = await self.llm.chat(messages + [{"role": "user", "content": WRAP_UP}], tools, usage, tool_choice="none")
+                        final_text = last.get("content")
+                    except (BadRequestError, LLMUnavailable):
+                        log.warning("no closing answer after %s steps", self.s.genie_max_steps)
+                final_text, stop = final_text or "Sorry, I couldn't finish that. Could you rephrase or narrow it down?", True
             if stop or new_msgs[-1].get("role") != "assistant" or new_msgs[-1].get("tool_calls"):
                 new_msgs.append({"role": "assistant", "content": final_text, "ui": ui})
             else:

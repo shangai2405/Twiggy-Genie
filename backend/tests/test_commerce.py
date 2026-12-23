@@ -130,6 +130,17 @@ def test_confirmation_flow(make_user):
         assert _code(lambda: orders.place(db, u, p3.confirmation_id)) == "CONFIRMATION_ALREADY_USED"
 
 
+def test_search_says_when_nothing_has_that_name(make_user):
+    """Genie kept searching for biryani in Delhi: 13 partial matches (Butter Chicken...) came back without a word about it."""
+    def note(query, city, **profile):
+        with session_scope() as db:
+            return catalog.search(db, db.get(User, make_user(city=city, **profile)), query=query).note
+    assert "nothing here has that name" in note("chicken biryani", "Delhi", diet="nonveg")
+    assert "can't be offered to this user" in note("egg fried rice", "Chennai", diet="nonveg", allergens=["egg"])
+    for query, city in (("masala dosa", "Bengaluru"), ("dosas", "Bengaluru"), ("chinese", "Delhi"), ("something spicy for dinner", "Pune")):
+        assert "only part" not in note(query, city, diet="nonveg"), query
+
+
 def test_a_placed_order_still_says_what_is_in_it(make_user):
     """Order lines used to come back with allergens=[] and no veg type, which reads as "nothing to worry about"."""
     uid = make_user(diet="nonveg", city="Bengaluru", budget=5000)

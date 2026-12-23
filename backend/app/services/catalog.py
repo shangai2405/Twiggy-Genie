@@ -49,6 +49,12 @@ def _score(tokens: list[str], dish: Dish, rest: Restaurant) -> int:
     return score
 
 
+def _covers(tokens: list[str], dish: Dish, rest: Restaurant) -> bool:
+    """Every word of the query is in the dish or cuisine name, or the query is the restaurant's name."""
+    food, rname = f"{dish.name} {rest.cuisine}".lower(), rest.name.lower()
+    return all(t in food for t in tokens) or all(t in rname for t in tokens)
+
+
 def dish_out(dish: Dish, user: User, distance_km: float | None) -> DishOut:
     verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
     return DishOut(
@@ -155,6 +161,7 @@ def search(
 
     excluded: Counter[str] = Counter()
     results: list[tuple[float, RestaurantSummary]] = []
+    exact = {"exists": False, "offered": False}    # dishes matching the whole query, not just a word of it
     for rest in restaurants:
         dist = geo.haversine_km(ulat, ulng, rest.lat, rest.lng)
         open_ok, _ = can_take_orders(rest)
@@ -163,6 +170,8 @@ def search(
             score = _score(tokens, dish, rest)
             if score <= 0:
                 continue  # not what the user asked for; not counted as "excluded"
+            covers = _covers(tokens, dish, rest)
+            exact["exists"] |= covers
             if not open_ok and not include_closed:
                 excluded["restaurant_closed"] += 1
                 continue
@@ -195,6 +204,7 @@ def search(
             if max_eta_minutes is not None and (d.eta_minutes or 0) > max_eta_minutes:
                 excluded["eta_too_long"] += 1
                 continue
+            exact["offered"] |= covers
             matches.append((score, d))
         if not matches:
             continue
@@ -242,6 +252,10 @@ def search(
             note = f"Nothing in {city} matches. {_cuisine_hint(db, city, cuisine)}"
         else:
             note = f"Nothing in {city} matches. {_cuisine_hint(db, city, cuisine)}"
+    elif not exact["offered"]:
+        why = ("the ones there are can't be offered to this user (see excluded_dish_counts)" if exact["exists"] else "nothing here has that name")
+        note = (f"These match only part of '{query}': {why}. If the user asked for it by name, searching again won't help; "
+                "tell them, and suggest one of these.")
     note = (note + _words_note(words)).strip()
     return SearchResult(
         restaurants=out,
