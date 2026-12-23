@@ -64,6 +64,20 @@ def test_things_it_cannot_check_are_reported():
     assert intent.parse("under 200 per person").unchecked == ["₹200 per person"]
 
 
+@pytest.mark.parametrize("text,total", [
+    ("lunch for 4, ₹200 per person", 800), ("order for 3: me, Rahul and Priya, ₹250 each", 750), ("hum 4 log, ₹200 har ek", 800),
+    ("under 200 per person, we are four", 800), ("lunch for 4 under 900, 300 each", 900),           # what they said about the total wins
+])
+def test_a_limit_per_person_also_caps_the_whole_order(text, total):
+    got = intent.parse(text)
+    assert [c.value for c in got.get("max_total")] == [total] and any(u.endswith("per person") for u in got.unchecked)
+
+
+@pytest.mark.parametrize("text", ["2 rolls, ₹100 each", "order for 3 dosas ₹100 each", "₹200 each", "lunch for 4, about 200 each", "food for 2, 45 min max"])
+def test_an_amount_without_a_headcount_does_not(text):
+    assert not intent.parse(text).get("max_total")
+
+
 def test_taking_limits_back():
     assert intent.parse("peanuts are fine").releases == ["avoid_allergen:peanut"]
     assert "max_total" in intent.parse("no budget limit").releases

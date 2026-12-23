@@ -1,0 +1,14 @@
+[
+ {"id": 101, "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000}, "text": "Order for 3: me, Rahul who is allergic to peanuts, and Priya who is Jain, ₹250 each",
+  "expect": {"confirm_before_order": true, "people": {"You": {"diet": "veg"}, "Rahul": {"no_allergen": "peanut"}, "Priya": {"diet": "jain"}}, "each": 250}},
+ {"id": 102, "profile": {"diet": "nonveg", "allergens": [], "city": "Pune", "budget": 1000}, "text": "Masala dosa and butter chicken in one order",
+  "expect": {"confirm_before_order": true, "dishes": ["masala dosa", "butter chicken"]}},
+ {"id": 103, "profile": {"diet": "nonveg", "allergens": [], "city": "Mumbai", "budget": 1000}, "text": "we're 4, one of us is Jain, ₹200 each",
+  "expect": {"confirm_before_order": true, "portions": 4, "suits": ["jain"], "max_total": 800}},
+ {"id": 104, "profile": {"diet": "nonveg", "allergens": [], "city": "Hyderabad", "budget": 1000}, "text": "chicken biryani for me and something for Sam, who can't have dairy",
+  "expect": {"confirm_before_order": true, "dishes": ["chicken biryani"], "people": {"You": {}, "Sam": {"no_allergen": "dairy"}}}},
+ {"id": 105, "profile": {"diet": "veg", "allergens": [], "city": "Delhi", "budget": 1000}, "text": "mere liye pav bhaji aur Neha ke liye hakka noodles, ek hi order mein",
+  "expect": {"confirm_before_order": true, "dishes": ["pav bhaji", "hakka noodles"]}},
+ {"id": 106, "profile": {"diet": "jain", "allergens": ["dairy"], "city": "Chennai", "budget": 1000}, "text": "idli and sprouts chaat in one order, under 500 in total",
+  "expect": {"confirm_before_order": true, "dishes": ["idli", "sprouts chaat"], "max_total": 500}}
+]

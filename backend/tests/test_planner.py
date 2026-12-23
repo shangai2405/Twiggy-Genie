@@ -2,11 +2,12 @@
 import json
 
 import pytest
+from sqlalchemy import select
 
 from app.db import session_scope
-from app.models import Dish, User
+from app.models import Dish, Restaurant, User
 from app.schemas import PlanPersonIn, PlanWantIn
-from app.services import cart, ledger, orders, planner, users
+from app.services import cart, catalog, ledger, orders, planner, users
 from app.services.errors import DomainError
 from app.services.rules import diet_allows
 
@@ -43,7 +44,7 @@ def test_one_restaurant_if_possible_two_if_needed(make_user):
         view = cart.fill(db, u, two.plan_id, 1)
         assert view.total == best.total and view.extra_fee == 40 and len(view.restaurants) == 2 and view.eta_minutes == best.eta_minutes
         p = orders.preview(db, u)
-        assert p.total == best.total and " + " in p.restaurant_name and {i.restaurant_name for i in p.items} == {r.name for r in p.restaurants}
+        assert p.total == best.total and " and " in p.restaurant_name and {i.restaurant_name for i in p.items} == {r.name for r in p.restaurants}
         o = orders.place(db, u, p.confirmation_id)
         assert o.total == best.total and o.extra_fee == 40 and len(o.restaurants) == 2 and cart.view(db, u).is_empty
         assert orders.track(db, u, o.order_id).extra_fee == 40
@@ -79,6 +80,15 @@ def test_the_list_of_people_is_checked_against_the_words(make_user):
         assert "Chicken" in dishes(db, said.options[0])["Rahul"].name and "vegetarian" in said.people[0].limits
         # the user's own diet can't be loosened at all
         assert "vegetarian" in planner.plan(db, u, [], [PlanPersonIn(name="me", diet="nonveg")], "anything, even chicken").people[0].limits
+
+
+def test_the_users_own_name_means_the_user(make_user):
+    with session_scope() as db:
+        u = db.get(User, make_user(diet="jain", city="Bengaluru", budget=2000))
+        u.name = "Asha Rao"
+        people = [PlanPersonIn(name="Asha", diet="nonveg"), PlanPersonIn(name="Ravi")]
+        p = planner.plan(db, u, [want("", "asha")], people, "something for me and Ravi")
+        assert [x.name for x in p.people] == ["You", "Ravi"] and "Jain" in p.people[0].limits          # and nobody can loosen the account's diet that way
 
 
 def test_the_accounts_allergies_cover_the_whole_order(make_user):
@@ -159,6 +169,44 @@ def test_limits_include_the_extra_fare(make_user):
         assert not tight.options and "within the user's limits" in tight.note
 
 
+def test_cheapest_is_the_cheapest_and_a_tight_budget_still_finds_it(make_user):
+    """Compared with every pair of kitchens in the city, not just each kitchen's best-rated dish."""
+    with session_scope() as db:
+        u = db.get(User, make_user(diet="nonveg", city="Bengaluru", budget=2000))
+        eater = {"name": "You", "you": True, "diet": "nonveg", "allergens": [], "avoid_names": [], "max_price": None}
+        kitchens = [r for r in db.scalars(select(Restaurant).where(Restaurant.city == u.city)) if catalog.can_take_orders(r)[0]]
+
+        def lowest(dish):
+            return min(d.price for r in kitchens for d in r.dishes if catalog.covers(catalog.tokens(dish), d, r) and not planner.conflicts(u, [eater], d))
+        true = lowest("masala dosa") + lowest("butter chicken") + 40
+        wants = [want("masala dosa"), want("butter chicken")]
+        assert planner.plan(db, u, wants, [], "cheapest please").options[0].total == true
+        assert [o.total for o in planner.plan(db, u, wants, [], "x", max_total=true).options] == [true]
+
+
+def test_the_first_option_arrives_within_the_hour_unless_asked_otherwise(make_user):
+    with session_scope() as db:
+        u = db.get(User, make_user(diet="jain", city="Mumbai", budget=2000))
+
+        def options(text):
+            return [(o.label, o.eta_minutes) for o in planner.plan(db, u, [want("idli"), want("sprouts chaat")], [], text).options]
+        labels = options("in one order")
+        assert labels[0][0] == "Cheapest within the hour" and labels[0][1] <= 60 and ("Cheapest", 106) in labels     # the slow one is still on offer
+        assert options("the cheapest you can find")[0][0] == "Cheapest" and options("jaldi chahiye")[0][0] == "Quickest"
+
+
+def test_what_people_can_pay_together_includes_the_extra_fare(make_user):
+    with session_scope() as db:
+        u = db.get(User, make_user(diet="nonveg", city="Bengaluru", budget=2000))
+        wants = [want("masala dosa", "Asha"), want("butter chicken", "Ravi")]
+        best = planner.plan(db, u, wants, [PlanPersonIn(name="Asha"), PlanPersonIn(name="Ravi")], "x").options[0]
+        assert best.extra_fee == 40
+        def people(spare):
+            return [PlanPersonIn(name=i.for_person, max_price=i.price + spare) for i in best.items]
+        assert not planner.plan(db, u, wants, people(0), "x").options           # each dish fits, but nobody can pay the ₹40
+        assert best.total in [o.total for o in planner.plan(db, u, wants, people(20), "x").options]
+
+
 def test_three_kitchens_become_two_and_the_rest_is_named(make_user):
     with session_scope() as db:
         u = db.get(User, make_user(diet="nonveg", city="Delhi", budget=2000))
@@ -197,6 +245,19 @@ def test_genie_plans_a_group_and_switches_option(live_server, make_user):
     ev = run_turn(genie, uid, "yes", ev[0]["id"])
     order = next(e["order"] for e in ev if e["type"] == "order")
     assert order["status"] == "PLACED" and {p["name"] for p in order["people"]} == {"You", "Rahul", "Priya"}
+
+
+def test_genie_plans_for_the_group_even_if_the_llm_starts_adding_dishes(live_server, make_user):
+    from tests.test_genie import call, run_turn
+    uid = make_user(diet="nonveg", city="Mumbai", budget=2000)
+    with session_scope() as db:
+        any_dish = next(d for d in db.scalars(select(Dish).join(Restaurant).where(Restaurant.city == "Mumbai")) if catalog.can_take_orders(d.restaurant)[0]).id
+    people = [{"name": "me"}, {"name": "Friend 1", "diet": "jain"}, {"name": "Friend 2"}, {"name": "Friend 3"}]
+    ev = run_turn(_genie(call("add_to_cart", {"dish_id": any_dish}), call("plan_order", {"people": people})), uid, "we're 4, one of us is Jain, ₹200 each")
+    tried = [(e["name"], e["ok"]) for e in ev if e["type"] == "tool_result"]
+    assert tried[1:] == [("add_to_cart", False), ("plan_order", True), ("use_plan", True), ("preview_order", True)]
+    p = next(e["preview"] for e in ev if e["type"] == "preview")
+    assert p["total"] <= 800 and [x["max_price"] for x in p["people"]] == [200] * 4 and "Jain" in p["people"][1]["limits"]
 
 
 def test_genie_combines_two_restaurants_and_says_what_it_costs(live_server, make_user):

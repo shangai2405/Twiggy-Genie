@@ -168,7 +168,7 @@ def view(db: Session, user: User) -> CartView:
     return CartView(
         is_empty=False,
         restaurant_id=rests[0].id,
-        restaurant_name=" + ".join(r.name for r in rests),
+        restaurant_name=" and ".join(r.name for r in rests),
         restaurants=[RestaurantRef(id=r.id, name=r.name) for r in rests],
         items=lines,
         item_count=sum(i.quantity for i in items),
@@ -192,7 +192,7 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
     group = planner.group(db, user)
     if for_person and not group:
         raise DomainError("NO_GROUP_ORDER", "for_person needs a group order. Call plan_order with the people and their limits first.")
-    who = planner.person(group, for_person) if for_person else None
+    who = planner.person(group, user, for_person) if for_person else None
     already = eaters_of(group, dish.id) if group and planner.shares(group, dish.id) else []
     validate_dish_for_user(db, user, dish, eaters=[who, *already] if who else (list(group.people) if group else None))
     ledger.refuse_dish(db, user, dish)

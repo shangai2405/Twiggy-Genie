@@ -5,13 +5,16 @@ import CartPanel from "./components/CartPanel";
 import Chat, { type ChatItem } from "./components/Chat";
 import { stripMarkdown } from "./components/Markdown";
 import ProfileDrawer from "./components/ProfileDrawer";
+import { VegMark } from "./food";
 import { speak } from "./voice";
 
 const FINAL = ["DELIVERED", "CANCELLED"];
+const DIET: Record<string, string> = { veg: "Vegetarian", jain: "Jain", eggetarian: "Eggetarian", nonveg: "Eats everything" };
+const SHORT: Record<string, string> = { veg: "Veg", jain: "Jain", eggetarian: "Egg", nonveg: "Non-veg" };
 const STATUS_TEXT: Record<string, string> = {
-  ACCEPTED: "✅ Restaurant accepted your order",
-  PREPARING: "👩‍🍳 Your food is being prepared",
-  OUT_FOR_DELIVERY: "🛵 Out for delivery",
+  ACCEPTED: "✅ The restaurant accepted your order",
+  PREPARING: "👩‍🍳 Your food is being cooked",
+  OUT_FOR_DELIVERY: "🛵 Your food is on the way",
   DELIVERED: "🎉 Delivered. Enjoy your meal!",
   CANCELLED: "❌ Order cancelled",
 };
@@ -29,6 +32,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
+  const [petals, setPetals] = useState(0);         // marigold petals when an order is placed
+  const [sheet, setSheet] = useState(false);       // on a phone the order opens as a sheet over the chat
   const conversationId = useRef<string | null>(null);
 
   const push = (it: ChatItem) => setItems((xs) => [...xs, it]);
@@ -67,7 +72,7 @@ export default function App() {
       setOrder(o);
       if (o.status !== last) {
         last = o.status;
-        if (STATUS_TEXT[o.status]) push({ kind: "status", text: `${STATUS_TEXT[o.status]} · ${o.order_id}` });
+        if (STATUS_TEXT[o.status]) push({ kind: "status", text: STATUS_TEXT[o.status] });
       }
     }, ctrl.signal).catch(() => {});
     return () => ctrl.abort();
@@ -110,7 +115,11 @@ export default function App() {
           case "preview":
             setPreview(e.preview);
             break;
+          case "plan":
+            push({ kind: "plan", plan: e.plan });
+            break;
           case "order":
+            if (e.order.status === "PLACED") setPetals((n) => n + 1);
             setOrder(e.order);
             setPreview(null);
             setUnchecked([]);
@@ -163,6 +172,8 @@ export default function App() {
   }
 
   function logout() {
+    setShowProfile(false);
+    setSheet(false);
     setToken(null);
     setProfile(null);
     setItems([]);
@@ -173,30 +184,43 @@ export default function App() {
     conversationId.current = null;
   }
 
+  const live = order && !FINAL.includes(order.status);
+  const bar = cart && !cart.is_empty ? { emoji: "🧾", text: `${cart.item_count} item${cart.item_count > 1 ? "s" : ""}, ₹${cart.total}`, go: "See your order" }
+    : live ? { emoji: "🛵", text: `Arriving in about ${order.minutes_remaining} min`, go: "Track it" } : null;
+
   if (loading) return <div className="loading"><span className="spinner" /></div>;
   if (!profile) return <AuthScreen onAuthed={() => { setLoading(true); bootstrap(); }} />;
 
   return (
     <div className="app">
       <header className="top">
-        <div className="brand"><span className="brand-mark">🧞</span> Twiggy <span>Genie</span></div>
-        <div className="prof-chip" onClick={() => setShowProfile(true)} title="Edit profile">
-          <span className="diet">{profile.diet}</span>
-          {profile.allergens.length > 0 && <span className="muted">no {profile.allergens.join(", ").replace(/_/g, " ")}</span>}
-          <span className="muted">· {profile.city} · ₹{profile.default_budget}</span>
-        </div>
+        <div className="brand"><span className="lamp" aria-hidden="true">🧞</span>Twiggy Genie</div>
+        <button className="prof-chip" onClick={() => setShowProfile(true)} title="Edit profile">
+          <VegMark type={profile.diet === "jain" ? "veg" : profile.diet === "eggetarian" ? "egg" : profile.diet} />
+          <span className="narrow">{SHORT[profile.diet] ?? profile.diet}</span>
+          <span className="wide">{DIET[profile.diet] ?? profile.diet}{profile.allergens.length > 0 && `, no ${profile.allergens.join(", ").replace(/_/g, " ")}`}</span>
+          <span className="extra">in {profile.city}, usually up to ₹{profile.default_budget}</span>
+        </button>
         <div className="top-actions">
-          <button className={"icon " + (speakOn ? "on" : "")} title="Read replies aloud" onClick={() => setSpeakOn(!speakOn)}>🔊</button>
-          <button className="ghost" onClick={() => setShowProfile(true)}>Profile</button>
-          <button className="ghost" onClick={logout}>Log out</button>
+          <button className={"on-dark " + (speakOn ? "on" : "")} aria-pressed={speakOn} aria-label="Read replies aloud" title="Read replies aloud" onClick={() => setSpeakOn(!speakOn)}>
+            <span aria-hidden="true">{speakOn ? "🔊" : "🔇"}</span> <span className="wide">{speakOn ? "Voice on" : "Voice off"}</span>
+          </button>
+          <button className="on-dark wide" onClick={logout}>Log out</button>
         </div>
       </header>
+      <div className="awning" aria-hidden="true"><i /></div>
+      {petals > 0 && <div className="petals" key={petals} aria-hidden="true">{Array.from({ length: 22 }, (_, i) => <i key={i} />)}</div>}
       <div className="body">
-        <Chat items={items} busy={busy} onSend={send} firstName={profile.name.split(" ")[0]} />
-        <CartPanel cart={cart} unchecked={unchecked} preview={preview} order={order} busy={busy}
-          onConfirm={() => send("yes")} onChange={() => send("I want to change something")} onCancelOrder={cancelOrder} />
+        <Chat items={items} busy={busy} onSend={send} firstName={profile.name.split(" ")[0]} diet={profile.diet} city={profile.city} orderBar={bar && (
+          <button type="button" className="orderbar" onClick={() => setSheet(true)}>
+            <span aria-hidden="true">{bar.emoji}</span><strong>{bar.text}</strong><span className="go">{bar.go}</span>
+          </button>
+        )} />
+        {sheet && <div className="sheet-bg" onClick={() => setSheet(false)} />}
+        <CartPanel cart={cart} unchecked={unchecked} preview={preview} order={order} busy={busy} open={sheet} onClose={() => setSheet(false)}
+          onConfirm={() => { setSheet(false); send("yes"); }} onChange={() => { setSheet(false); send("I want to change something"); }} onCancelOrder={cancelOrder} />
       </div>
-      {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} />}
+      {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} onLogout={logout} />}
     </div>
   );
 }

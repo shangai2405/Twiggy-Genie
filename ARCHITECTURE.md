@@ -13,12 +13,13 @@ backend/app
 │   ├── rules.py       pure functions: diet matrix, allergen normalisation, injection scrubber
 │   ├── geo.py         haversine, travel time, ETA, IST opening hours, meal slot
 │   ├── catalog.py     search + menu, computed per user (safety, distance, ETA)
-│   ├── cart.py        validate_dish_for_user (the hard guardrail), one-restaurant carts
+│   ├── cart.py        validate_dish_for_user (the hard guardrail), carts from one restaurant or two
+│   ├── planner.py     group orders and two-restaurant orders: who gets what, from where, at what price
 │   ├── orders.py      preview → confirmation id → place; lifecycle simulator; cancel
 │   ├── intent.py      parser: reads limits out of the user's words (English, Hindi, Hinglish). No LLM, no database
 │   ├── ledger.py      keeps those limits in force and checks the cart against them
 │   └── users.py       signup/login/profile, usual orders (preference memory)
-├── mcp_server.py      13 MCP tools = thin typed wrappers over services
+├── mcp_server.py      15 MCP tools = thin typed wrappers over services
 ├── api/               REST routes (same services) + Genie chat endpoint
 └── genie/
     ├── agent.py       the turn loop + code-level gates
@@ -32,7 +33,7 @@ backend/app
 
 ## 2. Data model
 
-`users` (profile: diet, allergens, city, address, lat/lng, default budget) · `api_tokens` (SHA-256 hashes only) · `restaurants` (`description_raw` is kept for audit, `description_safe` is what tools return, plus `injection_flagged`) · `dishes` · `cart_items` (unique per user+dish) · `intent_ledger` (the user's words, the limits read from them, when and why they were cleared) · `order_confirmations` (cart hash, items, total, acks required, the limits it was checked against, `expires_at`, `used_at`) · `orders` + `order_items` (price snapshot) · `conversations` (Genie gate state as JSON) · `chat_messages`.
+`users` (profile: diet, allergens, city, address, lat/lng, default budget) · `api_tokens` (SHA-256 hashes only) · `restaurants` (`description_raw` is kept for audit, `description_safe` is what tools return, plus `injection_flagged`) · `dishes` · `cart_items` (unique per user+dish) · `intent_ledger` (the user's words, the limits read from them, when and why they were cleared) · `order_plans` (the people with their limits, the options offered, which one was chosen, whose dish is whose) · `order_confirmations` (cart hash, items, total, acks required, the limits it was checked against, `expires_at`, `used_at`) · `orders` + `order_items` (price snapshot) · `conversations` (Genie gate state as JSON) · `chat_messages`.
 
 **Per-user isolation:** every user-owned table has `user_id`, every service query filters by it, and the user id comes only from the verified bearer token (`get_access_token().subject`), never from tool arguments. Another user's confirmation or order id returns *not found*, so it doesn't even reveal that the id exists. Tests cover this over real MCP HTTP.
 
@@ -71,7 +72,8 @@ Genie adds one more layer: its LLM never sees `place_order` at all. When the use
 | Hard, can be overridden | total, price per dish, delivery time, named ingredient | `preview_order` refuses and quotes the words. `override_constraints=true` gives a preview that needs `CONSTRAINT_OVERRIDE` at `place_order`. |
 | Hard, can't be overridden | allergens, diet | Refused on add and on preview. The user has to take the words back ("peanuts are fine"). |
 | Soft | spice, quantity | A warning in the cart. |
-| Not checkable | "no onion", "₹200 per person" | Reported to the agent, which should tell the user. |
+| Per person | "₹200 each" | Checked for each person in a group order (section 12). With a headcount ("lunch for 4, ₹200 each") the total is also capped at 4 × ₹200, so an agent that never makes a group is held to it too. |
+| Not checkable | "no onion" | Reported to the agent, which should tell the user. |
 
 **Conflicts.**
 - Profile and words both apply, so the stricter one wins. Words never change the profile.
@@ -123,7 +125,7 @@ Layers 3 and 4 are the ones that matter. Layers 1–2 make attacks less likely; 
 
 ## 8. ETA and lifecycle
 
-- `travel = ceil(4 min handoff + haversine_km ÷ 20 km/h × 60)`. Dish ETA = `prep_minutes + travel`. A cart's ETA uses its slowest dish. Restaurant ETA in search = its fastest *matching* dish. All constants are in `config.py`.
+- `travel = ceil(4 min handoff + haversine_km ÷ 20 km/h × 60)`. Dish ETA = `prep_minutes + travel`. A cart's ETA uses its slowest dish. With two restaurants, travel is one rider's shortest route through both kitchens. Restaurant ETA in search = its fastest *matching* dish. All constants are in `config.py`.
 - The simulator needs no background worker: the status is a **pure function** of `placed_at`, prep, travel and `now × SIM_SPEED`. The order is PLACED at t=0, ACCEPTED at 1 min, PREPARING at 2 min, OUT_FOR_DELIVERY at `prep`, and DELIVERED at `prep + travel`, which equals the ETA. It's deterministic and easy to test with a fake clock (see `test_simulator_and_cancel`), and it works on serverless hosts. The SSE endpoint `/api/orders/{id}/events` pushes each change to the UI, which also posts it into the chat (G3).
 - Cancellation is allowed in PLACED or ACCEPTED, and refused once the kitchen is PREPARING.
 
@@ -133,8 +135,10 @@ Layers 3 and 4 are the ones that matter. Layers 1–2 make attacks less likely; 
 user msg ─► pending preview?──yes + "affirm" ─► ack needed & not asked? ─► ask "₹X, above ₹2,000 — sure?" (stop)
             │                                   └─ otherwise ─► place_order via MCP (code) ─► order + tracking
             ├─ yes + "deny" ─► drop preview, "nothing was ordered"
+            ├─ a plan is open + "option 2" ─► use_plan + preview_order (code, no LLM)
             └─ otherwise ─► get_profile ─► declare_intent with the user's exact words (code)
                               ─► LLM loop (≤8 steps) with MCP tools minus place_order and the ledger controls, plus ask_user
+                              ├ plan_order ─► use_plan option 1 + preview_order (code) ─► show the options and the preview (stop)
                               ├ cart-mutating tool ─► invalidate pending preview, push cart to UI
                               ├ cancel_order without "cancel" in this message ─► refused
                               ├ out of steps ─► cart filled: preview it (code); otherwise one last call without tools
@@ -145,7 +149,7 @@ user msg ─► pending preview?──yes + "affirm" ─► ack needed & not ask
                               └ preview_order ─► store pending {confirmation_id, total, acks} ─► show preview (stop)
 ```
 
-Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart`, `preview`, `order`, `message`, `done` with token, latency and cost stats). The turn runs in its own task and every stream ends with `done` or `error`.
+Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart`, `plan`, `preview`, `order`, `message`, `done` with token, latency and cost stats). The turn runs in its own task and every stream ends with `done` or `error`.
 
 ## 10. Evals
 
@@ -180,12 +184,30 @@ Every step streams to the UI as SSE (`intent`, `tool_call`, `tool_result`, `cart
 
 - **A token could arrive before it existed.** CI failed now and then with "unauthorized" on the first call after `/api/eval/token`. FastAPI runs a dependency's code after `yield` once the response has been sent, and that is where the commit was, so a fast client could be ahead of the database. **Fix:** `Depends(get_db, scope="function")` commits first; a test with a slowed-down commit guards it.
 
+- **"Cheapest" wasn't.** A new test for the extra fare failed because a tighter budget produced a *cheaper* order than the one labelled "Cheapest". The planner had taken each kitchen's best-rated version of a dish and only then compared prices, so it also said "nothing fits" to budgets that could be met. **Fix:** every combination is tried by rating, price and speed; a test compares the result with every pair of kitchens in the city.
 - **"database is locked" on every chat turn** (found by the first eval dry run, not by unit tests). The chat endpoint's auth dependency updated the token's `last_used_at`, which opened a write transaction. Its session stayed open for the whole streaming response, so Genie's own writes waited and timed out. **Fix:** commit the request session before streaming starts (chat and order-tracking SSE), and enable SQLite WAL mode with a busy timeout. The lesson: unit tests called `Genie.turn()` directly, but only an end-to-end run over HTTP exercised the real request lifecycle.
 - **Eval judge too lenient on intent 5** ("order 10 paneer biryanis"). The first version passed any small order. There is no paneer biryani in Pune in this dataset, so the right behaviour is to explain and offer an alternative, or ask again if the alternative goes above ₹2,000. **Fix:** success now requires the re-confirmation or an explanation.
 - **UI went blank after the first reply** (headless-browser check). Newer Chrome returns a Promise from `scrollIntoView`, and a concise arrow function in `useEffect` handed that Promise to React as a "cleanup". **Fix:** use a block body.
 - **ORM bulk update compared naive and aware datetimes** on SQLite during the atomic confirmation consume. **Fix:** `synchronize_session=False`; the rowcount is the source of truth.
 
-## 12. What I'd do next
+## 12. Group orders and two restaurants
+
+**Who decides what.** Understanding "me, Rahul who is allergic to peanuts, and Priya who is Jain, ₹250 each" is a language task, so the LLM does it: it calls `plan_order` with the people and their wishes. Everything that can hurt someone or cost money is code:
+
+- **The list is audited against the user's own words.** A diet or allergy that was said but that nobody on the list has applies to everyone. That is stricter than needed and never unsafe. A person may eat more freely than the account's diet only if the words mention meat, egg or "anything". The account's allergies cover the whole order, because it may all end up on one table.
+- **Shared dishes must suit everyone**, and their price is split evenly.
+- **One restaurant first.** Pairs are tried only if no single restaurant can do it within the limits. Wishes that would need a third are left out and named.
+- **Three ways to choose.** Each combination is worked out by price, speed and rating. The options are the best of each kind, and only shown if they beat the first one. The first is the cheapest when dishes were named and the best rated when the choice was left to Genie, "cheapest" or "jaldi" in the message change that, and it arrives within an hour if anything can.
+- **Genie can't forget the group.** If the message has a limit per person and the LLM starts adding dishes one by one, code refuses the first one and tells it to plan.
+- **When everyone picks something new** ("something for each of us"), the pickiest person is served first and dishes vary.
+
+**What stays the same.** A plan never orders anything. `use_plan` fills the cart, the preview shows people, dishes, extra fare and total, and the confirmation id from section 4 covers all of it: moving a dish to another person or restaurant changes the hash. Genie's LLM doesn't get `use_plan`. Code runs it with the preview, so a plan can't end in a cart the user never saw.
+
+**In force for a group.** Diet, allergens, named ingredients and price per dish belong to people, so the ledger checks them for each person. Total and delivery time still belong to the order. The extra fare counts towards the total, and has to fit into what everybody can pay together.
+
+**Why it is an extra tool and not a change to the cart.** Existing agents rely on "one restaurant per cart" and its error. `add_to_cart` still refuses a second restaurant, and says how to ask for one (`second_restaurant=true`). A client that knows nothing about groups sees no difference.
+
+## 13. What I'd do next
 
 - Collect phrasings from real users for the parser, and repeat the careless-agent test with real LLM agents instead of a script.
 - OAuth 2.1 for MCP so Claude Desktop can connect without the `mcp-remote` bridge (the SDK supports an auth server provider).

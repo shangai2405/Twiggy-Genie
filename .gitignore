@@ -11,3 +11,4 @@ frontend/dist/
 backend/evals/results/transcripts/
 .DS_Store
 *.tsbuildinfo
+*.bundle

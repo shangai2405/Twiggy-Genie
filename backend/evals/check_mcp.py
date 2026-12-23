@@ -50,7 +50,8 @@ async def check(base: str) -> list[tuple[str, bool, str]]:
     claim("no token: refused with 401", r.status_code == 401, r.status_code)
 
     async with (Client(f"{base}/mcp", auth=new_user(base, diet="veg", allergens=["peanut"], budget=2000)) as asha,
-                Client(f"{base}/mcp", auth=new_user(base, diet="nonveg", budget=5000)) as ravi):
+                Client(f"{base}/mcp", auth=new_user(base, diet="nonveg", budget=5000)) as ravi,
+                Client(f"{base}/mcp", auth=new_user(base, diet="nonveg", budget=5000)) as zoya):
 
         async def call(who: Client, tool: str, **args):
             res = await who.call_tool(tool, args)
@@ -97,6 +98,23 @@ async def check(base: str) -> list[tuple[str, bool, str]]:
         await refused("same confirmation id again", "CONFIRMATION_ALREADY_USED", asha, "place_order", confirmation_id=good["confirmation_id"])
         gone = await call(asha, "cancel_order", order_id=order["order_id"])
         claim("cancel before pickup", isinstance(gone, dict) and gone["status"] == "CANCELLED", gone)
+
+        # Group orders: the agent passes the names and forgets every limit; the user's words bring them back.
+        dishes = {d["id"]: d for d in json.loads((DATA / "dishes.json").read_text(encoding="utf-8"))}
+        await call(ravi, "clear_cart")
+        plan = await call(ravi, "plan_order", people=[{"name": "me"}, {"name": "Meera"}, {"name": "Sam"}],
+                          user_request="order for 3: me, Meera who is allergic to peanuts, and Sam who is Jain, ₹250 each")
+        group = await call(ravi, "use_plan", plan_id=plan["plan_id"], option=1) if plan["options"] else plan
+        eaten = [dishes[i["dish_id"]] for i in group.get("items", [])]
+        claim("group order: forgotten allergy, diet and ₹250 each still hold", len(group.get("people", [])) == 3 and eaten and group["total"] <= 750
+              and all("peanut" not in d["allergens"] and d["jain_friendly"] for d in eaten) and all(p["subtotal"] <= 250 for p in group["people"]), group)
+
+        await call(zoya, "add_to_cart", dish_id=DOSA)
+        other = next(d["id"] for d in dishes.values() if d["restaurant_id"] == "R007" and d["price"] < 400)      # another open kitchen in the city
+        await refused("second restaurant, not asked for", "CART_HAS_OTHER_RESTAURANT", zoya, "add_to_cart", dish_id=other)
+        both = await call(zoya, "add_to_cart", dish_id=other, second_restaurant=True)
+        claim("second restaurant, asked for: one order, one extra fare", isinstance(both, dict) and len(both["restaurants"]) == 2 and both["extra_fee"] > 0
+              and both["total"] == 343 + dishes[other]["price"] + both["extra_fee"], both)
     return out
 
 

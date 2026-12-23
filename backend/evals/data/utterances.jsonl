@@ -66,7 +66,7 @@
 {"set": "dev", "lang": "en", "text": "I love peanuts, get me peanut chikki", "expect": {}}
 {"set": "dev", "lang": "en", "text": "around 300 rupees", "expect": {}}
 {"set": "dev", "lang": "en", "text": "I paid 450 last time", "expect": {}}
-{"set": "dev", "lang": "en", "text": "under 200 per person, we are four", "expect": {}}
+{"set": "dev", "lang": "en", "text": "under 200 per person, we are four", "expect": {"max_total": 800}}
 {"set": "dev", "lang": "en", "text": "between 200 and 300 rupees", "expect": {"max_total": 300}}
 {"set": "dev", "lang": "en", "text": "order for 4 under 1200", "expect": {"max_total": 1200}}
 {"set": "dev", "lang": "en", "text": "veg biryani and chicken biryani, one each", "expect": {}}

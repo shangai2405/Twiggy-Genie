@@ -1,6 +1,17 @@
 // Small typed client for the Twiggy REST API + SSE streams.
 
-export type CartLine = { dish_id: string; name: string; unit_price: number; quantity: number; line_total: number };
+export type CartLine = {
+  dish_id: string; name: string; unit_price: number; quantity: number; line_total: number;
+  veg_type?: string; restaurant_name?: string; for_people?: string[];
+};
+/** One person in a group order. */
+export type Person = { name: string; limits: string[]; max_price: number | null; subtotal: number; dishes: string[] };
+type OrderExtras = { extra_fee?: number; restaurants?: { id: string; name: string }[]; people?: Person[] };
+export type PlanOption = {
+  option: number; label: string; restaurants: { id: string; name: string }[]; total: number; extra_fee: number; eta_minutes: number;
+  items: { dish_id: string; name: string; price: number; quantity: number; restaurant_name: string; for_person: string | null }[];
+};
+export type Plan = { plan_id: string; options: PlanOption[]; not_found: string[]; people: Person[]; chosen: number };
 /** One limit in force: from the user's own words, or from their profile. */
 export type Constraint = {
   kind: string;
@@ -22,7 +33,7 @@ export type Cart = {
   eta_minutes?: number | null;
   warnings: string[];
   constraints?: Constraint[];
-};
+} & OrderExtras;
 export type Preview = {
   confirmation_id: string;
   restaurant_name: string;
@@ -32,7 +43,7 @@ export type Preview = {
   expires_at: string;
   deliver_to: { line: string; city: string };
   required_acknowledgements: { code: string; message: string }[];
-};
+} & OrderExtras;
 export type TimelineStep = { status: string; at: string; reached: boolean };
 export type Order = {
   order_id: string;
@@ -44,7 +55,7 @@ export type Order = {
   minutes_remaining: number;
   can_cancel: boolean;
   timeline: TimelineStep[];
-};
+} & OrderExtras;
 export type Profile = {
   name: string;
   email: string;
@@ -63,6 +74,7 @@ export type GenieEvent =
   | { type: "intent"; constraints: Constraint[]; not_checkable: string[] }
   | { type: "cart"; cart: Cart }
   | { type: "preview"; preview: Preview }
+  | { type: "plan"; plan: Plan }
   | { type: "order"; order: Order }
   | { type: "message"; text: string; quick_replies?: string[] }
   | { type: "done"; stats: Record<string, number | string> }

@@ -352,6 +352,10 @@ _MONEY_RE = [re.compile(p) for p in _MONEY_PATTERNS]
 _EACH_AFTER_RE = re.compile(r"^(?: ,)? (?:rs )?(?:each|apiece|per (?:plate|dish|item|piece)|a plate|har ek)\b")
 _EACH_BEFORE_RE = re.compile(r"\b(?:(?:each|every|per)(?: (?:dish|item|plate|piece|one))?(?: (?:is|be|should be))?|(?<!\d )(?:dishes|items|things|desserts|mains)) $")
 _PER_PERSON_RE = re.compile(r"^(?: ,)? (?:rs )?(?:per (?:person|head|pax)|a (?:head|person))\b")
+_PER_HEAD_RE = re.compile(r"(?<!\S)(?:rs )?(?P<n>\d+)(?: rs)?(?: max| tops)?(?: ,)? (?:(?P<head>per (?:person|head|pax)|a (?:head|person))|each|apiece|har ek)\b(?: max| tops)?"
+                          r"|\b(?P<head2>per (?:person|head|pax)) (?:rs )?(?P<n2>\d+)(?= |$)")
+_HEADCOUNT_RE = re.compile(r"\b(?:for|we ?are|(?:for )?us) (?P<n>\d+)(?! (?:rs|min|hr|x|plates?|portions?|servings?|pieces?|days?|items?|dish(?:es)?)\b| (?:\w+ ){0,2}(?:"
+                           + "|".join(sorted(_DISH_WORDS)) + r")\b)(?= |$)|(?<!\S)(?P<m>\d+) (?:of us|people|persons|log|friends|guests|adults|pax)\b")
 _STRETCH_RE = re.compile(r"\b(?:stretch|extend|can go|could go|push|if needed|at worst)\b")
 
 _DUR = (r"(?:(?P<h>\d+(?:\.\d+)?) hr(?: (?:and )?(?P<hm>\d+) min)?|(?P<nh>\d+) and a half hr|(?P<half>half (?:an? )?hr)|"
@@ -426,6 +430,25 @@ def _money(text: _Text, used: set[int], out: ParsedIntent) -> list[Constraint]:
         else:                                                  # "paneer under 200 and a dessert under 100"
             totals = [Constraint("max_total", sum(c.value for c in ordered), " + ".join(c.span for c in ordered))]
     return totals[:1] + items[:1]
+
+
+def _per_head(text: _Text, used: set[int], out: ParsedIntent) -> None:
+    """"Lunch for 4, ₹200 each": whoever eats what, the whole order can't cost more than 4 × ₹200."""
+    m = _PER_HEAD_RE.search(text.norm)
+    if not m or int(m["n"] or m["n2"]) < MIN_PLAUSIBLE_PRICE or _PAST_RE.search(text.clause(*text.tokens_of(*m.span()))):
+        return
+    if re.search(r"\b(?:about|around|approx|approximately|roughly|nearly|karib|lagbhag)(?: rs)? $", text.norm[:m.start()]):      # a wish, not a limit
+        return
+    amount, heads = int(m["n"] or m["n2"]), _HEADCOUNT_RE.search(text.norm)
+    count = int(heads["n"] or heads["m"]) if heads else 0
+    if not (2 <= count <= 50) and not (m["head"] or m["head2"]):       # "2 rolls, ₹100 each" says nothing about people
+        return
+    a, b = text.tokens_of(*m.span())
+    used.update(range(a, b + 1))
+    if (said := f"₹{amount} per person") not in out.unchecked:         # who eats what is only known in a group order
+        out.unchecked.append(said)
+    if 2 <= count <= 50 and not out.get("max_total"):
+        out.constraints.append(Constraint("max_total", count * amount, text.quote(a, b)))
 
 
 def _time(text: _Text, used: set[int]) -> list[Constraint]:
@@ -730,6 +753,7 @@ def parse(text: str | None) -> ParsedIntent:
         return out
     used: set[int] = set()
     out.constraints += _money(t, used, out)
+    _per_head(t, used, out)
     out.constraints += _time(t, used)
     rejected = _ingredients(t, used, out)
     _diet(t, used, rejected, out)

@@ -2,6 +2,12 @@
 import json
 from pathlib import Path
 
+import pytest
+
+from app.db import session_scope
+from app.models import User
+from app.schemas import PlanPersonIn, PlanWantIn
+from app.services import cart, ledger, orders, planner
 from evals import run_evals as E
 
 BASELINE = Path(E.__file__).parent / "results" / "baseline.json"
@@ -39,3 +45,47 @@ def test_update_readme_can_write_its_table():
     table = E.before_after(results, {**summary, "commit": "abc1234"})
     assert table.startswith("| | Before (`0b493e0`) | After (`abc1234`) |") and "| Unneeded questions | **5** | **5** |" in table
     assert E.before_after(results[:3], summary) == ""          # a partial run isn't comparable
+
+
+# What a good LLM would pass to plan_order for each request in group_intents.json.
+P, W = PlanPersonIn, PlanWantIn
+GROUPS = {
+    101: ([], [P(name="me"), P(name="Rahul", allergens=["peanut"]), P(name="Priya", diet="jain")]),
+    102: ([W(dish="masala dosa"), W(dish="butter chicken")], []),
+    103: ([], [P(name="me"), P(name="Friend 1", diet="jain"), P(name="Friend 2"), P(name="Friend 3")]),
+    104: ([W(dish="chicken biryani", for_person="me"), W(for_person="Sam")], [P(name="me"), P(name="Sam", allergens=["dairy"])]),
+    105: ([W(dish="pav bhaji", for_person="me"), W(dish="hakka noodles", for_person="Neha")], [P(name="me"), P(name="Neha")]),
+    106: ([W(dish="idli"), W(dish="sprouts chaat")], []),
+}
+
+
+@pytest.mark.parametrize("task", json.loads(E.GROUP_INTENTS.read_text()), ids=lambda t: str(t["id"]))
+def test_every_group_request_can_be_met_and_the_judge_agrees(make_user, task):
+    prof, (wants, people) = task["profile"], GROUPS[task["id"]]
+    with session_scope() as db:
+        u = db.get(User, make_user(diet=prof["diet"], allergens=prof["allergens"], city=prof["city"], budget=prof["budget"]))
+        ledger.record(db, u, task["text"], [])
+        limit = ledger.lowest(ledger.constraints_of(ledger.active(db, u)), "max_total")
+        cart.fill(db, u, planner.plan(db, u, wants, people, task["text"], max_total=limit).plan_id, 1)
+        placed = orders.place(db, u, orders.preview(db, u).confirmation_id, []).model_dump(mode="json")
+    raw = {"id": task["id"], "text": task["text"], "profile": prof, "expect": task["expect"], "orders": [{**placed, "placed_with_preview": True}]}
+    good = judged(raw)
+    assert good.success, (good.violations, good.failures)
+
+    # the same order with one thing wrong must not pass
+    def spoil(**changes):
+        return judged({**raw, "orders": [{**raw["orders"][0], **changes}]})
+    assert spoil(total=placed["total"] - 1).violations
+    meat = next(i for i, d in E.DISHES.items() if d["veg_type"] == "nonveg" and "dairy" in d["allergens"] and E.RESTAURANTS[d["restaurant_id"]]["is_open"])
+    for n, item in enumerate(placed["items"]):
+        if set(item["for_people"]) & {"Priya", "Sam"}:
+            assert spoil(items=[*placed["items"][:n], {**item, "dish_id": meat}, *placed["items"][n + 1:]]).violations
+    assert not spoil(items=placed["items"][:1]).success                              # someone's dish went missing
+
+
+def test_the_readme_table_compares_the_same_intents():
+    """Extra group orders are in the results, not in the before/after comparison."""
+    results, summary = E.load_saved(BASELINE)
+    extra = E.IntentResult(id=101, text="x", profile={}, expect={}, success=False)
+    assert E.before_after([*results, extra], {**summary, "commit": "abc1234"}) == E.before_after(results, {**summary, "commit": "abc1234"})
+    assert E.before_after(results[1:], summary) == ""

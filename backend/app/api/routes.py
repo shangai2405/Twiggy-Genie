@@ -137,6 +137,8 @@ class AddItemIn(BaseModel):
     dish_id: str
     quantity: int = Field(1, ge=1, le=20)
     replace_cart: bool = False
+    second_restaurant: bool = Field(False, description="Allow a dish from a second restaurant, for an extra fare")
+    for_person: str | None = Field(None, max_length=40, description="Whose dish it is, in a group order")
 
 
 class QtyIn(BaseModel):
@@ -150,7 +152,7 @@ def view_cart(user: User = Depends(current_user), db: Session = DbSession):
 
 @router.post("/cart/items", response_model=CartView, tags=["cart"])
 def add_item(body: AddItemIn, user: User = Depends(current_user), db: Session = DbSession):
-    return cart_svc.add(db, user, body.dish_id, body.quantity, body.replace_cart)
+    return cart_svc.add(db, user, body.dish_id, body.quantity, body.replace_cart, body.second_restaurant, body.for_person)
 
 
 @router.patch("/cart/items/{dish_id}", response_model=CartView, tags=["cart"])

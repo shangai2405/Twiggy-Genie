@@ -118,7 +118,7 @@ def test_the_deployment_check_passes(live_server):
     """evals/check_mcp.py is what we run against the live URL, so it has to stay correct."""
     from evals.check_mcp import check
     results = run(check(live_server))
-    assert len(results) == 17 and not [r for r in results if not r[1]]
+    assert len(results) == 20 and not [r for r in results if not r[1]]
 
 
 def test_a_response_never_arrives_before_its_data_is_saved(live_server, monkeypatch):

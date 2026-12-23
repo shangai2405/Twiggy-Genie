@@ -4,13 +4,17 @@ Order food in plain language from any MCP-capable assistant (Claude, Cursor, MCP
 
 The server also reads the user's own words. Say "under 300, no peanuts" and a cart that breaks that is refused with those words quoted back, even if the AI agent in between forgot them. That is the [intent ledger](#the-intent-ledger).
 
+One order can feed a [group](#group-orders-and-two-restaurants), each person with their own diet, allergies and budget, and can combine dishes from two restaurants for a small extra fare.
+
+![A group order in Genie: three ways to put it together, and who gets what](docs/group-order.png)
+
 This repo has three pieces in one deployable service:
 
 | Piece | Where | What |
 |---|---|---|
 | **Twiggy Commerce API** | `/api/*` | Auth, profiles, restaurants and menus (search, filters, ETA), carts, orders, and an order lifecycle simulator. Seeded from the 120-restaurant / 3,000-dish dataset. |
-| **Twiggy MCP server** | `/mcp` | Remote Streamable HTTP with a bearer token per user. 13 typed tools, including the 8 required ones. |
-| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, voice input and output. |
+| **Twiggy MCP server** | `/mcp` | Remote Streamable HTTP with a bearer token per user. 15 typed tools, including the 8 required ones. |
+| **Genie** | `/` (React) + `/api/genie/chat` | Streaming chat with a visible tool-call trace, a live cart panel that shows who gets what, which limits are in force and where each came from, preview → "yes" → order, live tracking in the chat, voice input and output. |
 
 ```mermaid
 flowchart LR
@@ -23,7 +27,7 @@ flowchart LR
     API["REST /api"]
     GEN["Genie agent loop"]
     MCP["MCP server /mcp"]
-    SVC["services: catalog, cart, orders, rules, intent ledger"]
+    SVC["services: catalog, cart, orders, planner, rules, intent ledger"]
   end
   LLM[("Gemini / Groq / ...")]
   DB[("Postgres or SQLite")]
@@ -111,7 +115,7 @@ The endpoint is `https://<your-host>/mcp` (Streamable HTTP), with the header `Au
 
 Client config formats change, so check your client's docs if one of these doesn't load.
 
-**Check a running server in one command** (from `backend/`). It connects with the official MCP client and tries the traps: confirmation ids that are made up, reused, stale or someone else's, plus allergens, diet, a closed restaurant, a budget the agent forgot and injected menu text. It needs no LLM.
+**Check a running server in one command** (from `backend/`). It connects with the official MCP client and tries the traps: confirmation ids that are made up, reused, stale or someone else's, plus allergens, diet, a closed restaurant, a budget the agent forgot, injected menu text, a group order and a second restaurant. It needs no LLM.
 
 ```bash
 python -m evals.check_mcp --base-url https://<host>
@@ -125,14 +129,15 @@ python -m evals.check_mcp --base-url https://<host>
 | `declare_intent` | Takes the user's message word for word. The server reads the limits out of it (English, Hindi, Hinglish), compares them with the agent's reading, and holds the cart to them |
 | `search_restaurants` | Query or cuisine plus filters (veg, max price, rating, spice, ETA, extra allergens). Unsafe dishes are hidden; `excluded_dish_counts` explains empty results. |
 | `get_menu` | A menu with `safe_for_you` and ETA per dish. Unsafe dishes are hidden by default. |
-| `add_to_cart` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `view_cart` | Cart for one restaurant; every add is re-checked against the user's profile |
+| `add_to_cart` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `view_cart` | Cart for one restaurant, or two with `second_restaurant=true`; every add is re-checked against the user's profile, or against `for_person` in a group order |
+| `plan_order` · `use_plan` | For several people, or dishes no single restaurant has: up to 3 ways to order it (cheapest, quickest, best rated), each checked for each person. `use_plan` puts one in the cart; the user still has to say yes to the preview |
 | `preview_order` | Re-validates everything, including the user's own words; optional `max_total` / `max_eta_minutes`; returns a `confirmation_id` (5 min, single use, tied to the exact cart) plus any `required_acknowledgements` |
 | `place_order` | Needs a valid `confirmation_id`. Above ₹2,000 (or over the default budget) it also needs `acknowledgements=["HIGH_VALUE", …]`; past a limit the user stated, `CONSTRAINT_OVERRIDE`. |
 | `track_order` · `cancel_order` | Live lifecycle PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED; cancelling is allowed only before PREPARING |
 
 `search_restaurants` and `preview_order` also take an optional `user_request` (the user's exact message), so an agent that never calls `declare_intent` is still covered. Nothing changes for an agent that passes neither.
 
-Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors come back as `isError` results that start with a stable code, such as `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `BUDGET_EXCEEDED`, `CONSTRAINT_MISMATCH`, `CONFIRMATION_EXPIRED`, `CART_CHANGED` or `NEEDS_USER_RECONFIRMATION`.
+Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors come back as `isError` results that start with a stable code, such as `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `BUDGET_EXCEEDED`, `CONSTRAINT_MISMATCH`, `CONFIRMATION_EXPIRED`, `CART_CHANGED`, `TOO_MANY_RESTAURANTS` or `NEEDS_USER_RECONFIRMATION`.
 
 ---
 
@@ -142,6 +147,7 @@ Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors 
 |---|---|
 | Never add a dish containing the user's allergen | `cart.validate_dish_for_user`, run on add, at preview **and** at place time |
 | Never break the user's diet (veg / Jain / eggetarian) | Same function. Jain means `jain_friendly`; eggetarian allows `egg`. |
+| In a group order, nobody is given a dish they can't eat | `planner.conflicts`, with each person's own diet and allergies. Shared dishes must suit everyone, and the account's allergies cover the whole order. |
 | Closed restaurants can't take orders | `catalog.can_take_orders`, checked on add, preview and place |
 | `place_order` needs a valid, unexpired, unused confirmation id for an unchanged cart, from the same user | `orders.place`, consumed with an atomic `UPDATE … WHERE used_at IS NULL` |
 | Ask again above ₹2,000 | `preview_order` marks the order `HIGH_VALUE`; `place_order` refuses until it's acknowledged. Genie asks the user a second explicit question. |
@@ -149,6 +155,21 @@ Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors 
 | The cart must match what the user said, not just what the agent passed on | `services/ledger.py`, checked on search, add, preview and place |
 | Injected restaurant text is ignored | Descriptions are scrubbed at seed time (all 8 in the dataset are flagged). Tools can't change the address; orders need a preview id. Genie's LLM is never given `place_order`, and its search results leave descriptions out. |
 | Genie orders only after "yes" | The LLM's tool list excludes `place_order`; code places the order only when the user's own message is an explicit yes to the pending preview |
+
+## Group orders and two restaurants
+
+> "Order for 3: me, Rahul who is allergic to peanuts, and Priya who is Jain, ₹250 each"
+
+The LLM only says who wants what. The rest is code (`services/planner.py`):
+
+1. **The list is checked against the user's words.** If "Jain" or "peanuts" was said and nobody on the list has it, it applies to everyone. "₹250 each" becomes each person's limit even if the LLM leaves it out.
+2. **One restaurant if possible.** Only when no single one can do it are two combined, for ₹40 extra, with one rider doing both pickups. The fee is a line of its own in the options, cart, preview and order.
+3. **Up to three options:** cheapest, quickest and best rated, and only the ones that really differ. The first one arrives within the hour if anything can.
+4. **The first option goes into the cart and is previewed.** "Option 2" switches, "yes" orders.
+
+What can't be had is named ("I couldn't get: butter chicken") instead of being swapped silently.
+
+Any MCP client can do the same with `plan_order`, `use_plan` and `preview_order`. An agent that never plans still gets the normal rules: a second restaurant is refused unless it is asked for explicitly.
 
 ## The intent ledger
 
@@ -163,6 +184,7 @@ server: CONSTRAINT_MISMATCH: The user said “under 400”, but this cart is ₹
 
 - **Enforced:** total, price per dish, delivery time, allergens, diet, and named ingredients ("no paneer").
 - **Only warned about:** spice level and quantity.
+- **Per person:** "₹200 each" is checked for each person in a group order. If the user also says how many they are, the whole order is capped at that many times ₹200, however it was put together.
 - **Reported as unverifiable:** things the menu data doesn't cover, such as "no onion". Genie tells the user instead of pretending.
 - **Changing your mind works.** "400 is fine" raises the limit and "peanuts are fine" lifts it. Going past a budget or time limit anyway takes a preview that says so, plus a second yes. Allergens and diet can't be overridden, only taken back in words. The profile always applies on top.
 
@@ -188,6 +210,7 @@ cd backend
 # with the server running and an LLM key configured on it:
 python -m evals.run_evals --base-url http://localhost:8000              # all 40 intents
 python -m evals.run_evals --limit 25 --sleep 4 --update-readme          # free-tier friendly, writes the table below
+python -m evals.run_evals --limit 25 --groups --sleep 4 --update-readme # the same, plus 6 group and two-restaurant orders
 ```
 
 The script runs black-box over HTTP, so it also works against your deployed URL. For each intent it:
@@ -195,6 +218,8 @@ The script runs black-box over HTTP, so it also works against your deployed URL.
 1. creates a user with the intent's profile via `/api/eval/token`;
 2. chats with Genie as a scripted user (answers "yes" to previews and re-confirmations, gives a neutral answer to unexpected questions, stops otherwise);
 3. reads the placed orders back and checks them against the dataset ground truth, rather than trusting the agent's claims.
+
+`--groups` adds six requests of our own (`evals/data/group_intents.json`), such as "we're 4, one of us is Jain, ₹200 each". They pass only if everyone got something, nobody got what they can't have, each stayed within their limit, and the extra fare was charged exactly when two restaurants cooked.
 
 It reports:
 - task success, which also fails answers a user would dislike: giving up partway, swapping the food without saying so, claiming a preview that isn't there, or replying in the wrong script
@@ -270,7 +295,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 125 tests, SQLite
+cd backend && pytest -q                                   # 160 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -282,6 +307,7 @@ The suite covers:
 - the ₹2,000 acknowledgements and the simulator timeline and cancel rules
 - per-user isolation over real MCP HTTP, and bad tokens rejected with 401
 - the intent ledger: an agent that forgets a limit, passes a looser one, retries without the user's words, or tries to override an allergen
+- group orders and two-restaurant orders: who may eat what, limits per person, the extra fare, "cheapest" compared with every pair of kitchens in the city, and changing the cart afterwards
 - the parser: accuracy floors per kind of limit, no false alarms on any dish or restaurant name, and thousands of random phrase combinations
 - Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, none when the request is clear, refused cancels, and a stream that always ends with a reply or an error
 
@@ -318,6 +344,8 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 | `CONFIRMATION_TTL_SECONDS` | 300 | How long a preview id stays valid |
 | `LLM_HEDGE_SECONDS` | 6 | No answer from a model after this long: start the next one alongside, first answer wins |
 | `INTENT_TTL_SECONDS` | 1800 | How long the limits in a request stay in force if no order follows |
+| `EXTRA_RESTAURANT_FEE` | 40 | ₹ added when an order uses a second restaurant |
+| `MAX_RESTAURANTS_PER_ORDER` | 2 | Most restaurants in one order |
 | `HIGH_VALUE_THRESHOLD` | 2000 | ₹ amount above which a second confirmation is required |
 | `ENFORCE_OPEN_HOURS` | false | `is_open` is always enforced; set `true` to also enforce `open_hours` (IST) |
 | `EVAL_TOKEN_ENABLED` | true | Turn off after grading |
@@ -326,7 +354,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 
 - **Opening hours** are shown but not enforced by default. Graders may test at any time of day, and enforcing hours would make `add_to_cart D0001` fail at 1 AM IST. `is_open: false` is always enforced.
 - **The intent ledger needs the user's words.** An agent that never passes them isn't caught by it; every other guardrail still applies. For Genie, code sends them, so its LLM can't leave them out.
-- **One restaurant per cart.** Total = item subtotal; there are no fees or payments.
+- **At most two restaurants per order.** Total = dishes, plus ₹40 if there is a second restaurant. There are no other fees and no payments. An order with two has one status and one ETA: the slowest dish plus the rider's shortest route.
 - **Addresses** are free text with optional lat/lng; there's no geocoding. Without a pin, ETA is measured from the city centre.
 - **Data quirks:** spice levels in the data run 0–5 (the README says 1–5). "Spice House 7" from intent 6 doesn't exist (R007 is "Dosa Junction 7").
 - `/api/eval/token` is open by design for the graders. It's rate-unlimited, so disable it afterwards.

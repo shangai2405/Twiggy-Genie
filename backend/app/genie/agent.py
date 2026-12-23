@@ -86,7 +86,10 @@ def _summarize(name: str, ok: bool, data: Any) -> str:
         return f"{data.get('total_restaurants', 0)} restaurants" + (f" · {data['note'][:120]}" if data.get("note") else "")
     if name == "get_menu":
         return f"{len(data.get('dishes', []))} dishes shown, {data.get('hidden_unsafe_count', 0)} hidden as unsafe"
-    if name in CART_MUTATING or name == "view_cart":
+    if name == "plan_order":
+        n = len(data.get("options", []))
+        return f"{n} way{'s' if n != 1 else ''} to order it, from ₹{min(o['total'] for o in data['options'])}" if n else (data.get("note") or "nothing fits")[:160]
+    if name in CART_MUTATING or name in ("view_cart", "use_plan"):
         return "cart empty" if data.get("is_empty") else f"{data.get('item_count')} item{'s' if data.get('item_count') != 1 else ''} · ₹{data.get('total')}"
     if name == "preview_order":
         return f"₹{data.get('total')} · ETA {data.get('eta_minutes')} min · needs yes"
@@ -95,7 +98,8 @@ def _summarize(name: str, ok: bool, data: Any) -> str:
     if name == "declare_intent":
         said = [c["label"] for c in data.get("understood", []) if c["source"] == "user_words"]
         cant = [f"can't check: {x}" for x in data.get("not_checkable", [])]
-        return " · ".join(said + cant) or "no limits in this message"
+        each = ["a limit per person"] if "limit per person" in data.get("note", "") else []
+        return " · ".join(said + each + cant) or "no limits in this message"
     return "ok"
 
 
@@ -136,7 +140,7 @@ def _plan_lead(plan: dict, option: dict) -> str:
     """What the user has to know about this option before saying yes."""
     out = []
     if option["extra_fee"]:
-        out.append(f"No single restaurant has all of this, so I've combined **{option['restaurants'][0]['name']}** and "
+        out.append(f"No single restaurant can do all of this, so I've combined **{option['restaurants'][0]['name']}** and "
                    f"**{option['restaurants'][1]['name']}** in one delivery for ₹{option['extra_fee']} extra.")
     if plan["not_found"]:
         out.append("I couldn't get: " + "; ".join(plan["not_found"]) + ".")
@@ -362,6 +366,7 @@ class Genie:
             tools = mcp.openai_tools() + [ASK_USER_TOOL]
             final_text, ui = None, {}
             stop = nudged = corrected = cart_changed = False
+            per_person = any(u.endswith("per person") for u in parsed.unchecked)
             hits: list[dict] = []        # safe dishes found this turn
             mismatches = 0
 
@@ -467,6 +472,10 @@ class Genie:
                             stop = True
                     elif name == "place_order":
                         ok, data = False, "REFUSED: orders are placed by the app only after the user says yes to a preview. Call preview_order."
+                    elif name == "add_to_cart" and per_person and not state.get("plan"):
+                        per_person = False     # once is enough: the total is capped for the whole group anyway
+                        ok, data = False, ("REFUSED: the user gave a limit per person, so this is a group order. Call plan_order with everyone who "
+                                           "eats, what you know about each, and what each wants. It fills the cart.")
                     elif name == "cancel_order" and not policy.asks_to_cancel(text):
                         ok, data = False, "REFUSED: the user did not ask to cancel an order in this message."
                     else:

@@ -35,17 +35,17 @@ export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => voi
   }
 
   return (
+    <>
+    <div className="top"><div className="brand"><span className="lamp" aria-hidden="true">🧞</span>Twiggy Genie</div></div>
+    <div className="awning" aria-hidden="true"><i /></div>
     <div className="auth-wrap">
       <div className="auth-hero">
-        <div className="brand-mark">🧞</div>
-        <h1>
-          Twiggy <span>Genie</span>
-        </h1>
-        <p>Tell Genie what you're craving. It respects your diet and allergies every single time, and never orders without your yes.</p>
+        <h1>Say it. Genie orders it.</h1>
+        <p>Tell Genie what you feel like eating. It keeps to your diet, allergies and budget, and never orders without your yes.</p>
         <ul className="hero-points">
-          <li>“something spicy under ₹300 in 30 minutes”</li>
-          <li>“make it two”</li>
-          <li>“kuch halka sa lunch, jain”</li>
+          <li>“Something spicy under ₹300 in 30 minutes”</li>
+          <li>“Order for 3, and Rahul is allergic to peanuts”</li>
+          <li>“Kuch halka sa lunch, Jain”</li>
         </ul>
       </div>
       <form className="auth-card" onSubmit={submit}>
@@ -58,16 +58,16 @@ export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => voi
         <input type="password" required minLength={8} placeholder="Password (8+ characters)" value={form.password} onChange={(e) => set("password", e.target.value)} />
         {mode === "signup" && (
           <>
-            <label>Diet</label>
-            <div className="seg">
+            <label id="diet">Diet</label>
+            <div className="seg" role="group" aria-labelledby="diet">
               {DIETS.map(([v, l]) => (
-                <button type="button" key={v} className={form.diet === v ? "on" : ""} onClick={() => set("diet", v)}>{l}</button>
+                <button type="button" key={v} className={form.diet === v ? "on" : ""} aria-pressed={form.diet === v} onClick={() => set("diet", v)}>{l}</button>
               ))}
             </div>
-            <label>Allergies</label>
-            <div className="chips">
+            <label id="allergies">Allergies</label>
+            <div className="chips" role="group" aria-labelledby="allergies">
               {ALLERGENS.map((a) => (
-                <button type="button" key={a} className={allergens.includes(a) ? "chip on" : "chip"}
+                <button type="button" key={a} className={allergens.includes(a) ? "chip on" : "chip"} aria-pressed={allergens.includes(a)}
                   onClick={() => setAllergens((xs) => (xs.includes(a) ? xs.filter((x) => x !== a) : [...xs, a]))}>
                   {a.replace("_", " ")}
                 </button>
@@ -75,14 +75,14 @@ export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => voi
             </div>
             <div className="row">
               <div>
-                <label>City</label>
-                <select value={form.city} onChange={(e) => set("city", e.target.value)}>
+                <label htmlFor="city">City</label>
+                <select id="city" value={form.city} onChange={(e) => set("city", e.target.value)}>
                   {CITIES.map((c) => <option key={c}>{c}</option>)}
                 </select>
               </div>
               <div>
-                <label>Default budget (₹)</label>
-                <input type="number" min={50} value={form.default_budget} onChange={(e) => set("default_budget", Number(e.target.value))} />
+                <label htmlFor="budget">Default budget (₹)</label>
+                <input id="budget" type="number" min={50} value={form.default_budget} onChange={(e) => set("default_budget", Number(e.target.value))} />
               </div>
             </div>
             <input placeholder="Delivery address (e.g. 12th Main, Indiranagar)" value={form.address_line} onChange={(e) => set("address_line", e.target.value)} />
@@ -92,5 +92,6 @@ export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => voi
         <button className="primary" disabled={busy}>{busy ? "…" : mode === "signup" ? "Create account" : "Log in"}</button>
       </form>
     </div>
+    </>
   );
 }

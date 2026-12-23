@@ -186,7 +186,7 @@ def check(db: Session, user: User, items: list[CartItem], total: int, eta: int, 
         if p.max_price:
             over = p.subtotal - p.max_price
             out.append(ConstraintCheck(
-                kind="person_budget", value=f"{p.name} ₹{p.max_price}", label=f"max ₹{p.max_price} for {p.name}", source="user_words", strength="hard",
+                kind="person_budget", value=f"{p.name} ₹{p.max_price}", label=f"max ₹{p.max_price} for {'you' if p.name == 'You' else p.name}", source="user_words", strength="hard",
                 status="broken" if over > 0 else ("ok" if p.subtotal else "waiting"),
                 detail=f"{p.name}'s dishes come to ₹{p.subtotal}, ₹{over} over" if over > 0 else "", can_override=True))
     return out
