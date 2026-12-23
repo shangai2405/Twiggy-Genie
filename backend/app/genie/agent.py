@@ -129,6 +129,20 @@ def _menu_words() -> str:
     return re.sub(r"\(.*?\)|\bstreet\b", "", words.lower())    # "(Large)", "(Special)" and "Street Food" don't name a food
 
 
+_OPTION_RE = re.compile(r"^\W*(?:(?:use|take|pick|choose|go with|make it|i(?:'ll| will) take)\s+)?(?:the\s+)?option\s*(?:no\.?|number|#)?\s*([1-3])\W*(?:please|pls)?\W*$", re.I)
+
+
+def _plan_lead(plan: dict, option: dict) -> str:
+    """What the user has to know about this option before saying yes."""
+    out = []
+    if option["extra_fee"]:
+        out.append(f"No single restaurant has all of this, so I've combined **{option['restaurants'][0]['name']}** and "
+                   f"**{option['restaurants'][1]['name']}** in one delivery for ₹{option['extra_fee']} extra.")
+    if plan["not_found"]:
+        out.append("I couldn't get: " + "; ".join(plan["not_found"]) + ".")
+    return " ".join(out)
+
+
 def _missing_food(named: list[str], preview: dict) -> list[str]:
     """The food the user named, if part of it isn't in this order. Words that aren't food ("yaar", "office") are ignored."""
     with session_scope() as db:
@@ -139,12 +153,19 @@ def _missing_food(named: list[str], preview: dict) -> list[str]:
     return foods if any(stems[w] not in have for w in foods) else []
 
 
+def _names(people: list[str]) -> str:
+    people = [n.lower() if n == "You" else n for n in people]
+    return " and ".join([", ".join(people[:-1]), people[-1]]) if len(people) > 1 else "".join(people)
+
+
 def _preview_text(p: dict) -> str:
-    lines = [f"• {i['quantity']} × {i['name']} — ₹{i['line_total']}" for i in p["items"]]
+    lines = [f"• {i['quantity']} × {i['name']}{f' (for {_names(i["for_people"])})' if i.get('for_people') else ''} — ₹{i['line_total']}" for i in p["items"]]
+    if p.get("extra_fee"):
+        lines.append(f"• Extra fare for the second restaurant — ₹{p['extra_fee']}")
     text = (
         f"Here's your order from **{p['restaurant_name']}**:\n" + "\n".join(lines)
         + f"\n**Total ₹{p['total']}** · arrives in ~{p['eta_minutes']} min · to {p['deliver_to']['line']}\n"
-        + "".join(f"⚠️ You said “{c['quote']}”, but {c['detail']}.\n" for c in _exceeded(p))
+        + "".join(f"⚠️ {f'You said “{c["quote"]}”' if c['quote'] else f'The limit is {c["label"]}'}, but {c['detail']}.\n" for c in _exceeded(p))
         + "Reply **yes** to place it, or tell me what to change."
     )
     return text
@@ -278,7 +299,7 @@ class Genie:
                 state["pending"] = None
                 state["clarify_used"] = False
                 if ok:
-                    state["limits"] = None
+                    state["limits"] = state["plan"] = state["request_texts"] = None
                     state["last_order_id"] = data["order_id"]
                     msg = (f"Order placed! 🎉 **{data['order_id']}** from {data['restaurant_name']} · ₹{data['total']} · "
                            f"arriving in ~{data['eta_minutes']} min. I'll keep you posted here.")
@@ -312,6 +333,10 @@ class Genie:
             parsed = intent.parse(text)
             last_reply = next((m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant" and m.get("content")), "")
             answering = bool(state.get("clarify_used") or pending or last_reply.rstrip().endswith("?"))
+            fresh = not (answering or parsed.is_followup)
+            state["request_texts"] = [text] if fresh else [*(state.get("request_texts") or []), text][-6:]
+            if fresh:
+                state["plan"] = None
             limits = state.get("limits") or {}
             in_force: list[dict] = limits["said"] if limits and limits["until"] > time.time() else []
             if parsed.constraints or parsed.releases or parsed.loosen or parsed.unchecked or (
@@ -343,17 +368,48 @@ class Genie:
             def show_preview(data: dict, lead: str = "") -> tuple[str, dict]:
                 state["pending"] = {"confirmation_id": data["confirmation_id"], "total": data["total"],
                                     "required_acks": [a["code"] for a in data.get("required_acknowledgements", [])],
-                                    "exceeds": [c["quote"] for c in _exceeded(data)],
+                                    "exceeds": [c["quote"] or c["label"] for c in _exceeded(data)],
                                     "ack_asked": False, "acks_confirmed": False}
                 state["clarify_used"] = False
                 # Intent 24 on 23 Dec asked for Chinese and got a biryani preview without a word about it.
-                missing = [] if parsed.is_followup or _EXPLAINS_RE.search(lead) else _missing_food(parsed.food_words, data)
+                missing = [] if parsed.is_followup or state.get("plan") or _EXPLAINS_RE.search(lead) else _missing_food(parsed.food_words, data)
                 if missing:
                     lead = f"I couldn't find any “{' '.join(missing)}” that fits your request and profile, so this is an alternative. {lead}"
                 return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data), \
                     {"preview": data, "quick_replies": ["Yes, place it", "Change something"]}
 
-            for _step in range(self.s.genie_max_steps):
+            async def take_option(option: int, out: dict):
+                """Cart and preview for one option of the plan, by code. The preview is where the user decides."""
+                nonlocal tool_calls, cart_changed
+                plan = state["plan"]
+                for step, step_args in (("use_plan", {"plan_id": plan["plan_id"], "option": option}), ("preview_order", {})):
+                    call_id = _new_id("t_")
+                    yield {"type": "tool_call", "id": call_id, "name": step, "args": step_args, "by": "code"}
+                    ok, data = await mcp.call(step, step_args)
+                    tool_calls += 1
+                    yield {"type": "tool_result", "id": call_id, "name": step, "ok": ok, "summary": _summarize(step, ok, data), "data": data if ok else None}
+                    if not ok:
+                        out["error"] = str(data)
+                        return
+                    if step == "use_plan":
+                        cart_changed = True
+                        yield {"type": "cart", "cart": data}
+                plan["chosen"] = option
+                yield {"type": "plan", "plan": plan}
+                yield {"type": "preview", "preview": data}
+                text_out, ui_out = show_preview(data, _plan_lead(plan, plan["options"][option - 1]))
+                others = [f"Option {o['option']}" for o in plan["options"] if o["option"] != option]
+                out["text"], out["ui"] = text_out, {**ui_out, "quick_replies": ["Yes, place it", *others, "Change something"][:4]}
+
+            asked_option = _OPTION_RE.match(text) if state.get("plan") else None
+            if asked_option and int(asked_option.group(1)) <= len(state["plan"]["options"]):
+                out: dict = {}
+                async for event in take_option(int(asked_option.group(1)), out):
+                    yield event
+                final_text, stop = out.get("text") or f"I couldn't use that option: {out.get('error')}", True
+                ui = out.get("ui") or ui
+
+            for _step in range(0 if stop else self.s.genie_max_steps):
                 try:
                     msg = await self.llm.chat(messages, tools, usage)
                 except BadRequestError:
@@ -414,6 +470,8 @@ class Genie:
                     elif name == "cancel_order" and not policy.asks_to_cancel(text):
                         ok, data = False, "REFUSED: the user did not ask to cancel an order in this message."
                     else:
+                        if name == "plan_order":     # the people are the LLM's reading; the words they're checked against are the user's
+                            args = {**args, "user_request": " . ".join(state["request_texts"])[-1000:]}
                         ok, data = await mcp.call(name, args)
                         tool_calls += 1
                     yield {"type": "tool_result", "id": tc["id"], "name": name, "ok": ok,
@@ -423,6 +481,15 @@ class Genie:
                     new_msgs.append(tool_msg)
                     if ok and name == "search_restaurants":
                         hits += _hits(data)
+                    if ok and name == "plan_order" and data["options"]:
+                        state["plan"], out = {k: data[k] for k in ("plan_id", "options", "not_found", "people", "note")}, {}
+                        async for event in take_option(1, out):
+                            yield event
+                        if out.get("text"):
+                            final_text, ui, stop = out["text"], out["ui"], True
+                        else:
+                            state["plan"] = None
+                            messages.append({"role": "user", "content": f"(From the app, not the user) The plan couldn't be used: {out['error']}"})
                     if ok and (name in CART_MUTATING or name == "view_cart"):
                         if name in CART_MUTATING:
                             state["pending"] = None  # any cart change invalidates the old preview

@@ -1,4 +1,4 @@
-"""Carts: one per user, one restaurant at a time.
+"""Carts: one per user, from one restaurant, or two when the user agrees to the extra fare.
 
 validate_dish_for_user() is the hard guardrail. It runs on every add and is
 re-run at preview and at place time, so a profile change, a closed
@@ -11,9 +11,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
-from app.models import CartItem, Dish, User
-from app.schemas import CartLine, CartView
-from app.services import catalog, geo, ledger, rules
+from app.models import CartItem, Dish, OrderPlan, Restaurant, User
+from app.schemas import CartLine, CartView, RestaurantRef
+from app.services import catalog, geo, ledger, planner, rules
 from app.services.errors import DomainError, not_found
 from app.services.users import user_point
 
@@ -38,7 +38,9 @@ def get_dish(db: Session, dish_id: str) -> Dish:
     return dish
 
 
-def validate_dish_for_user(db: Session, user: User, dish: Dish, extra_allergens: list[str] | None = None) -> None:
+def validate_dish_for_user(db: Session, user: User, dish: Dish, extra_allergens: list[str] | None = None,
+                           eaters: list[dict] | None = None) -> None:
+    """`eaters`: in a group order, the people this dish is for; their limits then apply instead of the user's diet."""
     rest = dish.restaurant
     ok, why = catalog.can_take_orders(rest)
     if not ok:
@@ -50,7 +52,14 @@ def validate_dish_for_user(db: Session, user: User, dish: Dish, extra_allergens:
             "OUT_OF_DELIVERY_AREA",
             f"{rest.name} is in {rest.city} ({dist:.0f} km away); it can't deliver to your address in {user.city}.",
         )
-    verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
+    if eaters:
+        if bad := planner.conflicts(user, eaters, dish):
+            code = "ALLERGEN_CONFLICT" if any("contains" in b for b in bad) else "DIET_CONFLICT"
+            raise DomainError(code, f"'{dish.name}' isn't right for this group ({'; '.join(bad)}). It was NOT added.",
+                              {"dish_id": dish.id, "for": [p["name"] for p in eaters]})
+        verdict = rules.check_dish("nonveg", user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
+    else:
+        verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
     allergen_hits = [r.split(":", 1)[1] for r in verdict.reasons if r.startswith("ALLERGEN:")]
     allergen_hits += [a for a in (dish.allergens or []) if a in (extra_allergens or []) and a not in allergen_hits]
     if allergen_hits:
@@ -80,13 +89,30 @@ def _items(db: Session, user: User) -> list[CartItem]:
     )
 
 
-def cart_hash(items: list[CartItem]) -> str:
-    """Fingerprint of exactly what would be ordered (dish, qty, price)."""
+def cart_hash(items: list[CartItem], group: OrderPlan | None = None) -> str:
+    """Fingerprint of exactly what would be ordered (dish, qty, price), and in a group order for whom."""
     payload = sorted((i.dish_id, i.quantity, i.dish.price) for i in items)
+    if group:
+        payload = [payload, sorted((d, sorted(who.items())) for d, who in (group.assigned or {}).items()), group.people]
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
-def cart_lines(items: list[CartItem]) -> list[CartLine]:
+def restaurants_of(items: list[CartItem]) -> list[Restaurant]:
+    return list({i.dish.restaurant_id: i.dish.restaurant for i in items}.values())
+
+
+def money(items: list[CartItem]) -> tuple[int, int]:
+    """(total, extra fare in it)"""
+    fee = planner.extra_fee(len(restaurants_of(items)))
+    return sum(i.dish.price * i.quantity for i in items) + fee, fee
+
+
+def eaters_of(group: OrderPlan | None, dish_id: str) -> list[dict] | None:
+    return planner.people_for(group, dish_id) if group else None
+
+
+def cart_lines(items: list[CartItem], group: OrderPlan | None = None) -> list[CartLine]:
+    two = len(restaurants_of(items)) > 1
     return [
         CartLine(
             dish_id=i.dish_id,
@@ -97,18 +123,17 @@ def cart_lines(items: list[CartItem]) -> list[CartLine]:
             prep_minutes=i.dish.prep_minutes,
             veg_type=i.dish.veg_type,
             allergens=list(i.dish.allergens or []),
+            restaurant_name=i.dish.restaurant.name if two else "",
+            for_people=list(planner.shares(group, i.dish_id)),
         )
         for i in items
     ]
 
 
 def order_eta(user: User, items: list[CartItem]) -> tuple[int, int, int]:
-    """(prep, travel, eta) for a cart: the slowest dish sets the prep time."""
-    rest = items[0].dish.restaurant
-    ulat, ulng = user_point(user)
-    dist = geo.haversine_km(ulat, ulng, rest.lat, rest.lng)
+    """(prep, travel, eta) for a cart: the slowest dish sets the prep time; one rider does every pickup."""
     prep = max(i.dish.prep_minutes for i in items)
-    travel = geo.travel_minutes(dist)
+    travel = planner.route(user, restaurants_of(items))
     return prep, travel, prep + travel
 
 
@@ -117,18 +142,20 @@ def view(db: Session, user: User) -> CartView:
     if not items:
         return CartView(is_empty=True, constraints=ledger.check(db, user, [], 0, 0))
     s = get_settings()
-    rest = items[0].dish.restaurant
-    lines = cart_lines(items)
-    total = sum(line.line_total for line in lines)
+    group = planner.group(db, user)
+    rests = restaurants_of(items)
+    lines = cart_lines(items, group)
+    total, fee = money(items)
     _, _, eta = order_eta(user, items)
     warnings = []
-    ok, why = catalog.can_take_orders(rest)
-    if not ok:
-        warnings.append(f"RESTAURANT_CLOSED: {why}")
+    for rest in rests:
+        ok, why = catalog.can_take_orders(rest)
+        if not ok:
+            warnings.append(f"RESTAURANT_CLOSED: {why}")
+    owner = {"name": "You", "diet": user.diet, "allergens": []}
     for i in items:
-        v = rules.check_dish(user.diet, user.allergens or [], i.dish.veg_type, i.dish.jain_friendly, i.dish.allergens or [])
-        if not v.safe:
-            warnings.append(f"UNSAFE_ITEM: {i.dish.name} {rules.explain_reasons(v.reasons)}; remove it.")
+        if bad := planner.conflicts(user, eaters_of(group, i.dish_id) or [owner], i.dish):
+            warnings.append(f"UNSAFE_ITEM: {i.dish.name} ({'; '.join(bad) if group else bad[0].split(': ', 1)[1]}); remove it.")
     if total > s.high_value_threshold:
         warnings.append(f"HIGH_VALUE: total ₹{total} is above ₹{s.high_value_threshold}; the user must confirm it twice.")
     if total > user.default_budget:
@@ -137,35 +164,53 @@ def view(db: Session, user: User) -> CartView:
     for c in checks:
         if c.status == "broken" and c.source != "profile":
             code = "CONSTRAINT_MISMATCH" if c.strength == "hard" else "CHECK"
-            warnings.append(f"{code}: the user said “{c.quote or c.label}”, but {c.detail}.")
+            warnings.append(f"{code}: {f'the user said “{c.quote}”' if c.quote else f'the limit is {c.label}'}, but {c.detail}.")
     return CartView(
         is_empty=False,
-        restaurant_id=rest.id,
-        restaurant_name=rest.name,
+        restaurant_id=rests[0].id,
+        restaurant_name=" + ".join(r.name for r in rests),
+        restaurants=[RestaurantRef(id=r.id, name=r.name) for r in rests],
         items=lines,
         item_count=sum(i.quantity for i in items),
         total=total,
+        extra_fee=fee,
+        people=planner.people_view(group, items) if group else [],
         eta_minutes=eta,
         warnings=warnings,
         constraints=checks,
     )
 
 
-def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: bool = False) -> CartView:
+def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: bool = False,
+        second_restaurant: bool = False, for_person: str | None = None) -> CartView:
     s = get_settings()
     if quantity < 1 or quantity > s.max_item_quantity:
         raise DomainError("INVALID_QUANTITY", f"Quantity must be between 1 and {s.max_item_quantity}.")
     dish = get_dish(db, dish_id)
-    validate_dish_for_user(db, user, dish)
+    if replace_cart and not for_person:
+        planner.close(db, user)                    # a new cart is a new order, for the user again
+    group = planner.group(db, user)
+    if for_person and not group:
+        raise DomainError("NO_GROUP_ORDER", "for_person needs a group order. Call plan_order with the people and their limits first.")
+    who = planner.person(group, for_person) if for_person else None
+    already = eaters_of(group, dish.id) if group and planner.shares(group, dish.id) else []
+    validate_dish_for_user(db, user, dish, eaters=[who, *already] if who else (list(group.people) if group else None))
     ledger.refuse_dish(db, user, dish)
     items = _items(db, user)
-    if items and items[0].dish.restaurant_id != dish.restaurant_id:
-        if not replace_cart:
+    rests = restaurants_of(items)
+    if items and dish.restaurant_id not in {r.id for r in rests}:
+        if not replace_cart and second_restaurant:
+            if len(rests) >= s.max_restaurants_per_order:
+                raise DomainError("TOO_MANY_RESTAURANTS", f"One order can use at most {s.max_restaurants_per_order} restaurants.")
+        elif not replace_cart:
             raise DomainError(
                 "CART_HAS_OTHER_RESTAURANT",
-                f"The cart has items from {items[0].dish.restaurant.name}. A cart can hold one restaurant at a time. "
-                "Ask the user, then call add_to_cart again with replace_cart=true to start a new cart.",
+                f"The cart has items from {' and '.join(r.name for r in rests)}. Ask the user, then call add_to_cart again with "
+                f"replace_cart=true to start a new cart"
+                + (f", or with second_restaurant=true to order from both in one delivery for ₹{s.extra_restaurant_fee} extra."
+                   if len(rests) < s.max_restaurants_per_order else "."),
             )
+    if replace_cart and items and dish.restaurant_id not in {r.id for r in rests}:
         db.execute(delete(CartItem).where(CartItem.user_id == user.id))
         db.flush()
         items = []
@@ -176,6 +221,27 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
         existing.quantity += quantity
     else:
         db.add(CartItem(user_id=user.id, dish_id=dish.id, quantity=quantity))
+    if who:
+        planner.assign(group, dish.id, who["name"], quantity)
+    planner.touch(group)
+    db.flush()
+    db.expire_all()
+    return view(db, user)
+
+
+def fill(db: Session, user: User, plan_id: str | None, option: int = 1) -> CartView:
+    """Replace the cart with one option of a plan. Every dish is checked again on the way in."""
+    db.execute(delete(CartItem).where(CartItem.user_id == user.id))
+    row, chosen = planner.choose(db, user, plan_id, option)
+    group = row if row.people else None
+    amounts: dict[str, int] = {}
+    for line in chosen.items:
+        amounts[line.dish_id] = amounts.get(line.dish_id, 0) + line.quantity
+        if group and line.for_person:
+            planner.assign(row, line.dish_id, line.for_person, line.quantity)
+    for dish_id, quantity in amounts.items():
+        validate_dish_for_user(db, user, get_dish(db, dish_id), eaters=eaters_of(group, dish_id))
+        db.add(CartItem(user_id=user.id, dish_id=dish_id, quantity=min(quantity, get_settings().max_item_quantity)))
     db.flush()
     db.expire_all()
     return view(db, user)
@@ -188,11 +254,14 @@ def set_quantity(db: Session, user: User, dish_id: str, quantity: int) -> CartVi
     item = db.scalar(select(CartItem).where(CartItem.user_id == user.id, CartItem.dish_id == dish_id.strip().upper()))
     if not item:
         raise not_found("NOT_IN_CART", f"Dish '{dish_id}' is not in the cart. Call view_cart to see what is.")
+    group = planner.group(db, user)
     if quantity == 0:
         db.delete(item)
     else:
-        validate_dish_for_user(db, user, item.dish)  # profile may have changed since it was added
+        validate_dish_for_user(db, user, item.dish, eaters=eaters_of(group, item.dish_id))  # profile may have changed since it was added
         item.quantity = quantity
+    planner.trim(group, item.dish_id, quantity)
+    planner.touch(group)
     db.flush()
     db.expire_all()
     return view(db, user)
@@ -203,6 +272,7 @@ def remove(db: Session, user: User, dish_id: str) -> CartView:
 
 
 def clear(db: Session, user: User) -> CartView:
+    planner.close(db, user)
     db.execute(delete(CartItem).where(CartItem.user_id == user.id))
     db.flush()
     return view(db, user)

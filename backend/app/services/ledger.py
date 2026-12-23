@@ -127,6 +127,17 @@ def label(kind: str, value: int | str) -> str:
     }.get(kind, f"{kind} {value}")
 
 
+PER_PERSON = ("diet", "avoid_allergen", "avoid_name", "max_item_price")
+
+
+def in_force(db: Session, user: User, entry: IntentLedger | None = None) -> list[Constraint]:
+    """The request's limits that apply to the whole order. In a group order, diets and allergies belong to people instead
+    (planner.py makes sure none of them got lost), so "I'm veg" doesn't stop Rahul's chicken."""
+    from app.services import planner
+    words = constraints_of(entry or active(db, user))
+    return [c for c in words if c.kind not in PER_PERSON] if planner.group(db, user) else words
+
+
 def _breaks(c: Constraint, items: list[CartItem], total: int, eta: int) -> str:
     """Why the cart breaks this limit, or '' if it doesn't."""
     dishes = [i.dish for i in items]
@@ -159,22 +170,32 @@ def _breaks(c: Constraint, items: list[CartItem], total: int, eta: int) -> str:
 
 def check(db: Session, user: User, items: list[CartItem], total: int, eta: int, entry: IntentLedger | None = None) -> list[ConstraintCheck]:
     """Every limit in force against this cart: the user's words first, then the profile."""
-    entry = entry or active(db, user)
+    from app.services import planner
+    group = planner.group(db, user)
     out: list[ConstraintCheck] = []
-    profile = [Constraint("diet", user.diet, "", "hard", "profile")] if user.diet != "nonveg" else []
+    profile = [Constraint("diet", user.diet, "", "hard", "profile")] if user.diet != "nonveg" and not group else []
     profile += [Constraint("avoid_allergen", a, "", "hard", "profile") for a in user.allergens or []]
-    words = constraints_of(entry)
+    words = in_force(db, user, entry)
     for c in words + [p for p in profile if (p.kind, p.value) not in {(w.kind, w.value) for w in words}]:
         why = _breaks(c, items, total, eta) if items else ""
         out.append(ConstraintCheck(
             kind=c.kind, value=c.value, label=label(c.kind, c.value), quote=c.span, source=c.source, strength=c.strength,
             status="broken" if why else ("ok" if items else "waiting"), detail=why,
             can_override=c.kind in OVERRIDABLE and c.source != "profile"))
+    for p in planner.people_view(group, items) if group else []:
+        if p.max_price:
+            over = p.subtotal - p.max_price
+            out.append(ConstraintCheck(
+                kind="person_budget", value=f"{p.name} ₹{p.max_price}", label=f"max ₹{p.max_price} for {p.name}", source="user_words", strength="hard",
+                status="broken" if over > 0 else ("ok" if p.subtotal else "waiting"),
+                detail=f"{p.name}'s dishes come to ₹{p.subtotal}, ₹{over} over" if over > 0 else "", can_override=True))
     return out
 
 
 def _quoted(c: ConstraintCheck) -> str:
-    return f"The user said “{c.quote}”" if c.source == "user_words" else f"You declared {c.label}"
+    if c.source == "user_words":
+        return f"The user said “{c.quote}”" if c.quote else f"The limit is {c.label}"
+    return f"You declared {c.label}"
 
 
 def broken(checks: list[ConstraintCheck]) -> list[ConstraintCheck]:
@@ -216,7 +237,7 @@ def dish_conflicts(words: list[Constraint], dish: Dish) -> list[str]:
 
 def refuse_dish(db: Session, user: User, dish: Dish) -> None:
     """Adding something the user ruled out for themselves (allergen, diet) fails right away, not at preview."""
-    words = [c for c in constraints_of(active(db, user)) if c.kind in ("avoid_allergen", "diet") and c.strength == "hard"]
+    words = [c for c in in_force(db, user) if c.kind in ("avoid_allergen", "diet") and c.strength == "hard"]
     for c in words:
         if dish_conflicts([c], dish):
             item = SimpleNamespace(dish=dish, quantity=1)
@@ -248,8 +269,10 @@ def declare(db: Session, user: User, items: list[CartItem], total: int, eta: int
                 disagreements.append(f"You passed {label(c.kind, c.value)}, but the user said “{p.span}” ({label(p.kind, p.value)}). Their words are in force.")
     entry = record(db, user, user_request, agent, continues)
     checks = check(db, user, items, total, eta, entry)
-    unchecked = list(entry.unchecked) if entry else []
+    unchecked = [u for u in (entry.unchecked if entry else []) if not u.endswith(" per person")]
     notes = []
+    if entry and len(unchecked) < len(entry.unchecked):
+        notes.append("A limit per person is enforced once you call plan_order with the people.")
     if not entry or not entry.constraints:
         notes.append("No limits found in these words.")
     if unchecked:

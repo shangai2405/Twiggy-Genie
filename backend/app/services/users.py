@@ -99,15 +99,19 @@ def update_profile(db: Session, user: User, upd: ProfileUpdate) -> User:
 
 def usual_orders(db: Session, user: User, limit: int = 3) -> list[UsualOrder]:
     rows = db.execute(
-        select(Order.restaurant_id, Restaurant.name, OrderItem.dish_id, Dish.name, func.sum(OrderItem.quantity).label("n"))
+        select(Restaurant.id, Restaurant.name, OrderItem.dish_id, Dish.name, func.sum(OrderItem.quantity).label("n"))
+        .select_from(Order)
         .join(OrderItem, OrderItem.order_id == Order.id)
-        .join(Restaurant, Restaurant.id == Order.restaurant_id)
         .join(Dish, Dish.id == OrderItem.dish_id)
+        .join(Restaurant, Restaurant.id == Dish.restaurant_id)      # not the order's: it may have used two
         .where(Order.user_id == user.id, Order.cancelled_at.is_(None))
-        .group_by(Order.restaurant_id, Restaurant.name, OrderItem.dish_id, Dish.name)
+        .group_by(Restaurant.id, Restaurant.name, OrderItem.dish_id, Dish.name)
         .order_by(func.sum(OrderItem.quantity).desc())
-        .limit(limit)
+        .limit(limit * 4)
     ).all()
+    safe = {d.id for d in db.scalars(select(Dish).where(Dish.id.in_([r[2] for r in rows])))      # a friend's dish isn't "your usual"
+            if rules.check_dish(user.diet, user.allergens or [], d.veg_type, d.jain_friendly, d.allergens or []).safe}
+    rows = [r for r in rows if r[2] in safe][:limit]
     return [UsualOrder(restaurant_id=r[0], restaurant_name=r[1], dish_id=r[2], dish_name=r[3], times_ordered=int(r[4])) for r in rows]
 
 

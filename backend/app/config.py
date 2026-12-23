@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     jwt_secret: str = "dev-only-change-me"
     jwt_ttl_minutes: int = 60 * 24 * 7
     public_base_url: str = "http://localhost:8000"
+    extra_restaurant_fee: int = 40            # rupees, for a second restaurant in the same order
+    max_restaurants_per_order: int = 2
     render_git_commit: str = ""   # set by Render; /api/health shows it so you can tell which version is live
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # Comma-separated Host values for MCP DNS-rebinding protection. Empty = off

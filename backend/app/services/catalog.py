@@ -23,7 +23,7 @@ _STOPWORDS = {
 }
 
 
-def _tokens(text: str | None) -> list[str]:
+def tokens(text: str | None) -> list[str]:
     out = []
     for t in re.findall(r"[a-z]+", (text or "").lower()):
         if t in _STOPWORDS or len(t) < 3:
@@ -49,7 +49,7 @@ def _score(tokens: list[str], dish: Dish, rest: Restaurant) -> int:
     return score
 
 
-def _covers(tokens: list[str], dish: Dish, rest: Restaurant) -> bool:
+def covers(tokens: list[str], dish: Dish, rest: Restaurant) -> bool:
     """Every word of the query is in the dish or cuisine name, or the query is the restaurant's name."""
     food, rname = f"{dish.name} {rest.cuisine}".lower(), rest.name.lower()
     return all(t in food for t in tokens) or all(t in rname for t in tokens)
@@ -145,10 +145,10 @@ def search(
         raise DomainError("INVALID_ALLERGEN", str(e)) from e
     limit = max(1, min(limit, 20))
     # Limits from the user's own words apply whether or not the agent passed them on.
-    words = [c for c in ledger.constraints_of(ledger.active(db, user)) if c.strength == "hard"]
+    words = [c for c in ledger.in_force(db, user) if c.strength == "hard"]
     max_price = _tighter(max_price, ledger.lowest(words, "max_total", "max_item_price"))
     max_eta_minutes = _tighter(max_eta_minutes, ledger.lowest(words, "max_eta"))
-    tokens = _tokens(query)
+    query_words = tokens(query)
     ulat, ulng = user_point(user)
     s = get_settings()
 
@@ -167,11 +167,11 @@ def search(
         open_ok, _ = can_take_orders(rest)
         matches: list[tuple[int, DishOut]] = []
         for dish in rest.dishes:
-            score = _score(tokens, dish, rest)
+            score = _score(query_words, dish, rest)
             if score <= 0:
                 continue  # not what the user asked for; not counted as "excluded"
-            covers = _covers(tokens, dish, rest)
-            exact["exists"] |= covers
+            full = covers(query_words, dish, rest)
+            exact["exists"] |= full
             if not open_ok and not include_closed:
                 excluded["restaurant_closed"] += 1
                 continue
@@ -204,7 +204,7 @@ def search(
             if max_eta_minutes is not None and (d.eta_minutes or 0) > max_eta_minutes:
                 excluded["eta_too_long"] += 1
                 continue
-            exact["offered"] |= covers
+            exact["offered"] |= full
             matches.append((score, d))
         if not matches:
             continue
@@ -232,7 +232,7 @@ def search(
                 f"{top}. Do not relax diet or allergen rules; tell the user and offer a safe alternative "
                 "(e.g. search again without the cuisine/query filter)."
             )
-        elif tokens:
+        elif query_words:
             # No dish/cuisine/restaurant name contains any query word (e.g. "light healthy salad").
             # Relax ONLY the free-text query; every safety and user filter stays applied.
             relaxed = search(
@@ -290,7 +290,7 @@ def menu(db: Session, user: User, restaurant_id: str, include_unsafe: bool = Fal
     rows = sorted(rest.dishes, key=lambda d: d.id)
     dishes = [dish_out(d, user, dist) for d in rows]
     # Allergies and diet from the user's words hide dishes the same way the profile does.
-    words = [c for c in ledger.constraints_of(ledger.active(db, user)) if c.kind in ("avoid_allergen", "diet")]
+    words = [c for c in ledger.in_force(db, user) if c.kind in ("avoid_allergen", "diet")]
     for d, row in zip(dishes, rows, strict=True):
         if conflicts := ledger.dish_conflicts(words, row):
             d.safe_for_you = False

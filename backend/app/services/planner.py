@@ -1,0 +1,331 @@
+"""Group orders and orders from two restaurants.
+
+plan() takes what everyone wants and finds restaurants that can serve it: one if possible, two if needed (one rider, one
+extra fare). The agent says who wants what; the server keeps each person's limits and checks every dish against them.
+
+The agent's list of people is audited against the user's own words, like every other limit:
+  * a diet or allergy the user mentioned that nobody on the list has is applied to everyone;
+  * "₹200 each" applies to each person whatever the agent passed;
+  * someone may only eat more freely than the account's own diet if the user's words mention meat, egg or "anything";
+  * the account's allergies apply to every dish, because the food arrives together.
+"""
+import itertools
+import re
+import secrets
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.config import get_settings
+from app.models import Dish, OrderPlan, Restaurant, User
+from app.schemas import PersonView, PlanLine, PlanOption, PlanPersonIn, PlanResult, PlanWantIn, RestaurantRef
+from app.services import catalog, geo, intent, rules
+from app.services.errors import DomainError
+from app.services.users import user_point
+
+ME = {"me", "i", "myself", "you", "self", "user", "owner", "main", "mai"}
+_STRICTNESS = {"nonveg": 0, "eggetarian": 1, "veg": 2, "jain": 3}
+_FREELY_RE = re.compile(r"\b(?:non[- ]?veg\w*|meat|chicken|mutton|fish|prawns?|egg\w*|anda|everything|anything|kuch bhi|sab kuch|no restrictions?)\b", re.I)
+_PER_HEAD = r"(?:each|apiece|per\s+(?:person|head|pax)|a\s+(?:head|person)|har\s+ek)"
+_EACH_RE = re.compile(rf"(\d[\d,]{{1,6}})\s*(?:/-|rs\.?|rupees|bucks)?\s*(?:max|tops|or less)?\s*(?:for\s+)?{_PER_HEAD}\b"
+                      rf"|\b{_PER_HEAD}\s+(?:[a-z]+\s+){{0,3}}(?:₹|rs\.?)?\s*(\d[\d,]{{1,6}})", re.I)
+_SWEET_RE = re.compile(r"\b(?:desserts?|sweets?|sweet dish|mithai|meetha)\b", re.I)
+_SIZE_RE = re.compile(r"\s*\(.*?\)$")
+
+
+# ------------------------------------------------------------------ the active plan
+def _now():
+    from app.services.orders import utcnow
+    return utcnow()
+
+
+def active(db: Session, user: User) -> OrderPlan | None:
+    """The plan the current cart was filled from, if it is for named people or two restaurants."""
+    from app.services.orders import as_utc
+    row = db.scalar(select(OrderPlan).where(OrderPlan.user_id == user.id, OrderPlan.closed_at.is_(None), OrderPlan.chosen.is_not(None))
+                    .order_by(OrderPlan.created_at.desc()).limit(1))
+    return row if row and as_utc(row.expires_at) > _now() else None
+
+
+def group(db: Session, user: User) -> OrderPlan | None:
+    """The active plan, if it has people on it."""
+    row = active(db, user)
+    return row if row and row.people else None
+
+
+def close(db: Session, user: User) -> None:
+    for row in db.scalars(select(OrderPlan).where(OrderPlan.user_id == user.id, OrderPlan.closed_at.is_(None))):
+        row.closed_at = _now()
+    db.flush()
+
+
+def touch(row: OrderPlan | None) -> None:
+    if row:
+        row.expires_at = _now() + timedelta(seconds=get_settings().intent_ttl_seconds)
+
+
+def person(row: OrderPlan, name: str) -> dict:
+    key = name.strip().lower()
+    for p in row.people:
+        if p["name"].lower() == key or (p["you"] and key in ME):
+            return p
+    raise DomainError("PERSON_NOT_FOUND", f"Nobody called '{name}' is on this order. People: {', '.join(p['name'] for p in row.people)}.")
+
+
+def shares(row: OrderPlan | None, dish_id: str) -> dict[str, int]:
+    """Who gets this dish, and how many: {'Rahul': 1}."""
+    return dict((row.assigned or {}).get(dish_id, {})) if row else {}
+
+
+def assign(row: OrderPlan, dish_id: str, name: str, quantity: int) -> None:
+    who = {**shares(row, dish_id)}
+    who[name] = who.get(name, 0) + quantity
+    row.assigned = {**(row.assigned or {}), dish_id: who}
+
+
+def trim(row: OrderPlan | None, dish_id: str, quantity: int) -> None:
+    """The dish's quantity went down: take it from the people added last."""
+    who = shares(row, dish_id)
+    for name in reversed(list(who)):
+        extra = sum(who.values()) - quantity
+        if extra <= 0:
+            break
+        who[name] -= min(extra, who[name])
+    if row and row.assigned:
+        rest = {k: v for k, v in row.assigned.items() if k != dish_id}
+        kept = {n: q for n, q in who.items() if q}
+        row.assigned = {**rest, dish_id: kept} if kept else rest
+
+
+# ------------------------------------------------------------------ who may eat what
+def conflicts(user: User, people: list[dict], dish: Dish) -> list[str]:
+    """Why this dish isn't right for these people (all of them, if it is shared). Empty if it's fine."""
+    out = []
+    for p in people:
+        avoid = list(dict.fromkeys([*p["allergens"], *(user.allergens or [])]))
+        v = rules.check_dish(p["diet"], avoid, dish.veg_type, dish.jain_friendly, dish.allergens or [])
+        if not v.safe:
+            out.append(f"{p['name']}: {rules.explain_reasons(v.reasons)}")
+        out += [f"{p['name']}: asked for no {n}" for n in p.get("avoid_names", []) if n in dish.name.lower()]
+    return out
+
+
+def people_for(row: OrderPlan, dish_id: str) -> list[dict]:
+    """The people a dish is for. A dish nobody is named for is shared, so it has to suit everyone."""
+    who = shares(row, dish_id)
+    return [p for p in row.people if p["name"] in who] or list(row.people)
+
+
+def people_view(row: OrderPlan, items: list) -> list[PersonView]:
+    """Each person with their limits, their dishes and what those come to."""
+    out = []
+    for p in row.people:
+        mine = [(i, shares(row, i.dish_id).get(p["name"], 0)) for i in items]
+        shared = sum(i.dish.price * (i.quantity - sum(shares(row, i.dish_id).values())) for i in items)      # split evenly
+        out.append(PersonView(**_person_out(p), subtotal=sum(i.dish.price * q for i, q in mine) + round(shared / len(row.people)),
+                              dishes=[f"{q} × {i.dish.name}" if q > 1 else i.dish.name for i, q in mine if q]))
+    return out
+
+
+# ------------------------------------------------------------------ reading the people
+def _audit(user: User, people: list[PlanPersonIn], text: str) -> tuple[list[dict], list[str]]:
+    parsed, notes, out = intent.parse(text), [], []
+    each = min((int((m.group(1) or m.group(2)).replace(",", "")) for m in _EACH_RE.finditer(text or "")), default=0)     # "₹200 each"
+    each = each if each >= intent.MIN_PLAUSIBLE_PRICE else None
+    freely = bool(_FREELY_RE.search(text or ""))
+    for p in people:
+        you = p.name.strip().lower() in ME
+        try:
+            allergens = rules.normalize_allergens(p.allergens)
+        except ValueError as e:
+            raise DomainError("INVALID_ALLERGEN", str(e)) from e
+        diet = p.diet or user.diet
+        if you and _STRICTNESS[diet] < _STRICTNESS[user.diet]:
+            diet = user.diet
+        elif _STRICTNESS[diet] < _STRICTNESS[user.diet] and not freely:
+            notes.append(f"{p.name} is held to the account's {user.diet} diet: the user's words don't say {p.name} eats more than that.")
+            diet = user.diet
+        out.append({"name": "You" if you else p.name.strip()[:40], "you": you, "diet": diet, "allergens": allergens, "avoid_names": [],
+                    "max_price": min(x for x in (p.max_price, each) if x) if (p.max_price or each) else None})
+    names = [p["name"].lower() for p in out]
+    if len(set(names)) < len(names):
+        raise DomainError("DUPLICATE_PERSON", "Give each person a different name.")
+    for c in parsed.constraints:       # nothing the user said may get lost on the way
+        if c.kind == "avoid_allergen" and not any(c.value in p["allergens"] for p in out):
+            notes.append(f"The user said “{c.span}” and you didn't say who that is, so it applies to everyone.")
+            for p in out:
+                p["allergens"] = [*p["allergens"], c.value]
+        elif c.kind == "diet" and c.strength == "hard" and not any(_STRICTNESS[p["diet"]] >= _STRICTNESS[str(c.value)] for p in out):
+            notes.append(f"The user said “{c.span}” and you didn't say who that is, so it applies to everyone.")
+            for p in out:
+                p["diet"] = str(c.value)
+        elif c.kind == "avoid_name":
+            for p in out:
+                p["avoid_names"] = [*p["avoid_names"], str(c.value)]
+    return out, notes
+
+
+# ------------------------------------------------------------------ planning
+def route(user: User, rests: list[Restaurant]) -> int:
+    """Minutes on the road for one rider: the quicker of the two orders when there are two pickups."""
+    ulat, ulng = user_point(user)
+    legs = []
+    for path in itertools.permutations(rests):
+        stops = [(r.lat, r.lng) for r in path] + [(ulat, ulng)]
+        legs.append(sum(geo.travel_minutes(geo.haversine_km(*a, *b)) for a, b in itertools.pairwise(stops)))
+    return min(legs)
+
+
+def extra_fee(n_restaurants: int) -> int:
+    return max(0, n_restaurants - 1) * get_settings().extra_restaurant_fee
+
+
+def plan(db: Session, user: User, wants: list[PlanWantIn], people: list[PlanPersonIn], user_request: str,
+         max_total: int | None = None, max_eta: int | None = None, max_item_price: int | None = None) -> PlanResult:
+    s = get_settings()
+    folks, notes = _audit(user, people, user_request) if people else ([], [])
+    owner = {"name": "You", "you": True, "diet": user.diet, "allergens": [], "avoid_names": [], "max_price": None}
+    lookup = {p["name"].lower(): p for p in folks}
+
+    def who(name: str | None) -> list[dict]:
+        if not name:
+            return folks or [owner]
+        key = "you" if name.strip().lower() in ME else name.strip().lower()
+        if key not in lookup:
+            raise DomainError("PERSON_NOT_FOUND", f"'{name}' isn't in people. Add them there with their diet and allergies.")
+        return [lookup[key]]
+
+    todo = [(w, who(w.for_person)) for w in wants if 1 <= w.quantity <= s.max_item_quantity]
+    named = {p["name"] for w, ps in todo if w.for_person for p in ps}
+    todo += [(PlanWantIn(dish="", for_person=p["name"]), [p]) for p in folks if p["name"] not in named and not any(not w.for_person for w, _ in todo)]
+    if not todo:
+        raise DomainError("NOTHING_TO_PLAN", "Say what is wanted (wants) or who the order is for (people).")
+    if len(todo) > 12:
+        raise DomainError("TOO_MANY_ITEMS", "Plan at most 12 dishes at a time.")
+
+    kitchens = [r for r in db.scalars(select(Restaurant).where(Restaurant.city == user.city).options(selectinload(Restaurant.dishes)))
+                if catalog.can_take_orders(r)[0]]
+    menu: dict[tuple[int, str], list[Dish]] = {}       # (want, restaurant) -> dishes there that fit, best rated first
+    sweet = bool(_SWEET_RE.search(user_request or ""))
+    missing: list[str] = []
+    for n, (w, eaters) in enumerate(todo):
+        tokens, reasons, seen = catalog.tokens(w.dish), {}, False
+        budgets = [p["max_price"] for p in eaters if w.for_person and p["max_price"]]
+        cap = min([b // w.quantity for b in budgets] + [x for x in (max_item_price,) if x], default=None)
+        for r in kitchens:
+            if not tokens and r.cuisine == "Desserts" and not sweet:       # "order for 3" means a meal
+                continue
+            named_here = [d for d in r.dishes if not tokens or catalog.covers(tokens, d, r)]
+            seen |= bool(named_here)
+            safe = []
+            for d in named_here:
+                if bad := conflicts(user, eaters, d):
+                    reasons[bad[0]] = reasons.get(bad[0], 0) + 1
+                else:
+                    safe.append(d)
+            if fits := [d for d in safe if cap is None or d.price <= cap]:
+                menu[n, r.id] = sorted(fits, key=lambda d: (-d.rating, d.price))
+            elif safe:
+                reasons[f"over ₹{cap}"] = reasons.get(f"over ₹{cap}", 0) + 1
+        if not any(k[0] == n for k in menu):
+            why = max(reasons, key=reasons.get) if reasons else "not on any menu here" if not seen else "not available"
+            missing.append(f"{w.dish or 'something suitable'}{f' for {w.for_person}' if w.for_person else ''} ({why})")
+    doable = [n for n in range(len(todo)) if any(k[0] == n for k in menu)]
+    if not doable:
+        return PlanResult(options=[], not_found=missing, people=[_person_out(p) for p in folks], extra_fee_per_restaurant=s.extra_restaurant_fee,
+                          note=" ".join([*notes, "Nothing on this list can be ordered. Tell the user why and suggest something else."]))
+
+    by_id = {r.id: r for r in kitchens}
+    reach = {ids: [n for n in doable if any((n, i) in menu for i in ids)] for k in (1, 2) for ids in itertools.combinations(by_id, k)}
+    most = max(reach.values(), key=len)
+    if len(most) < len(doable):        # dishes from three kinds of kitchens: plan what two restaurants can do, and say what is left out
+        for n in doable:
+            if n not in most:
+                missing.append(f"{todo[n][0].dish or 'something suitable'}{f' for {todo[n][0].for_person}' if todo[n][0].for_person else ''} (would need a third restaurant)")
+        doable = most
+
+    def option(ids: tuple[str, ...]) -> PlanOption | None:
+        choices = {n: sorted((d for i in ids for d in menu.get((n, i), [])), key=lambda d: (-d.rating, d.price)) for n in doable}
+        if not all(choices.values()):
+            return None
+        chosen, taken = {}, set()
+        for n in sorted(doable, key=lambda n: len({d.name for d in choices[n]})):      # the pickiest first, so others can work around them
+            here, w = choices[n], todo[n][0]
+            fresh = [d for d in here if _SIZE_RE.sub("", d.name) not in taken]       # "something for each": not the same dish three times
+            dish = (fresh or here)[0] if not w.dish.strip() else here[0]
+            taken.add(_SIZE_RE.sub("", dish.name))
+            chosen[n] = dish
+        picks = [(todo[n][0], chosen[n]) for n in doable]
+        used = [by_id[i] for i in ids if any(d.restaurant_id == i for _, d in picks)]
+        if len(used) < len(ids):
+            return None
+        fee = extra_fee(len(used))
+        total = sum(d.price * w.quantity for w, d in picks) + fee
+        eta = max(d.prep_minutes for _, d in picks) + route(user, used)
+        spent: dict[str, float] = {}
+        for w, d in picks:
+            for p in who(w.for_person):
+                spent[p["name"]] = spent.get(p["name"], 0) + d.price * w.quantity / (1 if w.for_person else len(folks) or 1)
+        if any(p["max_price"] and spent.get(p["name"], 0) > p["max_price"] for p in folks):
+            return None
+        if (max_total and total > max_total) or (max_eta and eta > max_eta):
+            return None
+        return PlanOption(
+            option=0, restaurants=[RestaurantRef(id=r.id, name=r.name) for r in used], items_total=total - fee, extra_fee=fee, total=total, eta_minutes=eta,
+            items=[PlanLine(dish_id=d.id, name=d.name, price=d.price, quantity=w.quantity, restaurant_name=by_id[d.restaurant_id].name,
+                            for_person=(who(w.for_person)[0]["name"] if w.for_person else None)) for w, d in picks])
+
+    singles = [o for r in kitchens if (o := option((r.id,)))]
+    pairs = [] if singles else [o for c in itertools.combinations(by_id, 2) if (o := option(c))]
+    ratings = {d.id: d.rating for ds in menu.values() for d in ds}
+
+    def rating(o: PlanOption) -> float:
+        return sum(ratings[i.dish_id] for i in o.items) / len(o.items)
+    ways = [("Cheapest", lambda o: (o.total, o.eta_minutes)), ("Quickest", lambda o: (o.eta_minutes, o.total)),
+            ("Best rated", lambda o: (-rating(o), o.total))]
+    if any(not todo[n][0].dish.strip() for n in doable):           # they left the choice to us
+        ways = [ways[2], ways[0], ways[1]]
+    options: list[PlanOption] = []
+    for label, key in ways:
+        best = min((o for o in singles or pairs if o not in options), key=key, default=None)
+        if best and (not options or key(best) < key(options[0])):  # only if it really is cheaper / quicker / better rated
+            best.option, best.label = len(options) + 1, label
+            options.append(best)
+        elif not options:
+            break
+    if pairs:
+        notes.append(f"No single restaurant has all of this, so these use two: one delivery, ₹{s.extra_restaurant_fee} extra. Tell the user.")
+    if not options:
+        notes.append("These dishes exist, but not together within the user's limits. Tell them, and offer to drop or change something.")
+    if missing:
+        notes.append("Not everything could be found (see not_found). Tell the user before they confirm.")
+    now = _now()
+    row = OrderPlan(id="pln_" + secrets.token_urlsafe(9), user_id=user.id, people=folks, options=[o.model_dump() for o in options], assigned={},
+                    request_text=(user_request or "")[:1000], created_at=now, expires_at=now + timedelta(seconds=s.intent_ttl_seconds))
+    db.add(row)
+    db.flush()
+    return PlanResult(plan_id=row.id, options=options, not_found=missing, people=[_person_out(p) for p in folks],
+                      extra_fee_per_restaurant=s.extra_restaurant_fee, note=" ".join(notes))
+
+
+def _person_out(p: dict) -> dict:
+    limits = [] if p["diet"] == "nonveg" else [{"veg": "vegetarian", "jain": "Jain", "eggetarian": "eggetarian"}[p["diet"]]]
+    limits += [f"no {a.replace('_', ' ')}" for a in p["allergens"]] + [f"no {n}" for n in p["avoid_names"]]
+    return {"name": p["name"], "limits": limits, "max_price": p["max_price"]}
+
+
+def choose(db: Session, user: User, plan_id: str | None, option: int) -> tuple[OrderPlan, PlanOption]:
+    from app.services.orders import as_utc
+    stmt = select(OrderPlan).where(OrderPlan.user_id == user.id, OrderPlan.closed_at.is_(None)).order_by(OrderPlan.created_at.desc())
+    row = db.scalar(stmt.where(OrderPlan.id == plan_id.strip()) if plan_id else stmt.limit(1))
+    if not row or as_utc(row.expires_at) <= _now():
+        raise DomainError("PLAN_NOT_FOUND", "No such plan, or it expired. Call plan_order again.")
+    if not 1 <= option <= len(row.options):
+        raise DomainError("OPTION_NOT_FOUND", f"This plan has {len(row.options)} option(s).")
+    for other in db.scalars(select(OrderPlan).where(OrderPlan.user_id == user.id, OrderPlan.closed_at.is_(None), OrderPlan.id != row.id)):
+        other.closed_at = _now()
+    row.chosen, row.assigned = option, {}
+    touch(row)
+    db.flush()
+    return row, PlanOption(**row.options[option - 1])

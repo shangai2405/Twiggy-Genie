@@ -79,11 +79,70 @@ class CartLine(BaseModel):
     prep_minutes: int
     veg_type: str
     allergens: list[str]
+    restaurant_name: str = Field("", description="Which restaurant it comes from, when the order uses two")
+    for_people: list[str] = Field(default_factory=list, description="Who it is for, in a group order")
+
+
+class RestaurantRef(BaseModel):
+    id: str
+    name: str
+
+
+class PersonView(BaseModel):
+    """One person in a group order."""
+    name: str
+    limits: list[str] = Field(default_factory=list, description="e.g. 'vegetarian', 'no peanut'")
+    max_price: int | None = None
+    subtotal: int = 0
+    dishes: list[str] = Field(default_factory=list)
+
+
+class PlanWantIn(BaseModel):
+    dish: str = Field("", max_length=80, description="A dish or cuisine by name, e.g. 'masala dosa'. Empty: any dish that suits the person")
+    quantity: int = 1
+    for_person: str | None = Field(None, description="Name from `people`, 'me' for the user. Leave out for a dish everyone shares")
+
+
+class PlanPersonIn(BaseModel):
+    name: str = Field(max_length=40, description="As the user calls them; 'me' for the user")
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] | None = Field(None, description="Leave out if the user didn't say")
+    allergens: list[str] = Field(default_factory=list)
+    max_price: int | None = Field(None, ge=1, description="This person's own limit in rupees")
+
+
+class PlanLine(BaseModel):
+    dish_id: str
+    name: str
+    price: int
+    quantity: int
+    restaurant_name: str
+    for_person: str | None = None
+
+
+class PlanOption(BaseModel):
+    option: int
+    label: str = Field("", description="Why it is on the list: 'Best rated', 'Cheapest' or 'Quickest'")
+    restaurants: list[RestaurantRef]
+    items: list[PlanLine]
+    items_total: int
+    extra_fee: int = Field(description="Extra fare for the second restaurant; 0 with one")
+    total: int
+    eta_minutes: int
+
+
+class PlanResult(BaseModel):
+    plan_id: str | None = None
+    options: list[PlanOption] = Field(description="Up to three, the first is the suggestion")
+    not_found: list[str] = Field(default_factory=list, description="Wanted, but not orderable, and why")
+    people: list[PersonView] = Field(default_factory=list)
+    extra_fee_per_restaurant: int = 0
+    cart_filled: bool = Field(False, description="True if option 1 is now in the cart")
+    note: str = ""
 
 
 class ConstraintCheck(BaseModel):
     """One limit in force, and whether the current cart respects it."""
-    kind: str = Field(description="max_total, max_item_price, max_eta, avoid_allergen, avoid_name, diet, min_spice, max_spice or quantity")
+    kind: str = Field(description="max_total, max_item_price, max_eta, avoid_allergen, avoid_name, diet, min_spice, max_spice, quantity or person_budget")
     value: int | str
     label: str = Field(description="Short form for display, e.g. 'max ₹300'")
     quote: str = Field("", description="The user's exact words this came from; empty for profile rules")
@@ -100,7 +159,10 @@ class CartView(BaseModel):
     restaurant_name: str | None = None
     items: list[CartLine] = Field(default_factory=list)
     item_count: int = 0
-    total: int = Field(0, description="Rupees. Item subtotal; Twiggy charges no extra fees.")
+    total: int = Field(0, description="Rupees, including extra_fee")
+    extra_fee: int = Field(0, description="Extra fare when the order uses a second restaurant; otherwise 0")
+    restaurants: list[RestaurantRef] = Field(default_factory=list)
+    people: list[PersonView] = Field(default_factory=list, description="Group orders: each person, their limits and dishes")
     eta_minutes: int | None = None
     warnings: list[str] = Field(default_factory=list)
     constraints: list[ConstraintCheck] = Field(
@@ -134,6 +196,9 @@ class PreviewResult(BaseModel):
     restaurant_name: str
     items: list[CartLine]
     total: int
+    extra_fee: int = 0
+    restaurants: list[RestaurantRef] = Field(default_factory=list)
+    people: list[PersonView] = Field(default_factory=list)
     eta_minutes: int
     deliver_to: Address
     required_acknowledgements: list[AckRequirement] = Field(
@@ -157,6 +222,9 @@ class OrderOut(BaseModel):
     restaurant_name: str
     items: list[CartLine]
     total: int
+    extra_fee: int = 0
+    restaurants: list[RestaurantRef] = Field(default_factory=list)
+    people: list[PersonView] = Field(default_factory=list)
     placed_at: datetime
     eta_minutes: int
     estimated_delivery_at: datetime

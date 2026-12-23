@@ -11,7 +11,7 @@ from app.config import get_settings
 
 # Tools the LLM may never call directly. Placing an order happens in code, only after the user says "yes" to
 # a preview, and the user's words are sent by code, so the LLM can't reword them (see agent.py).
-HIDDEN_FROM_LLM = {"place_order", "declare_intent"}
+HIDDEN_FROM_LLM = {"place_order", "declare_intent", "use_plan"}
 HIDDEN_PARAMS = {"user_request", "override_constraints"}
 
 

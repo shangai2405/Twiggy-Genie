@@ -13,9 +13,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
 from app.models import CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
-from app.schemas import AckRequirement, Address, CartLine, OrderList, OrderOut, PreviewResult, TimelineStep
+from app.schemas import AckRequirement, Address, CartLine, OrderList, OrderOut, PersonView, PreviewResult, RestaurantRef, TimelineStep
 from app.services import cart as cart_svc
-from app.services import ledger, rules
+from app.services import ledger, planner, rules
 from app.services.errors import DomainError, not_found
 from app.services.users import user_address
 
@@ -66,10 +66,12 @@ def preview(
         extra = rules.normalize_allergens(avoid_allergens)
     except ValueError as e:
         raise DomainError("INVALID_ALLERGEN", str(e)) from e
+    group = planner.group(db, user)
+    planner.touch(group)
     for item in items:  # re-check every guardrail at preview time
-        cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=extra)
-    lines = cart_svc.cart_lines(items)
-    total = sum(line.line_total for line in lines)
+        cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=extra, eaters=cart_svc.eaters_of(group, item.dish_id))
+    lines = cart_svc.cart_lines(items, group)
+    total, fee = cart_svc.money(items)
     prep, travel, eta = cart_svc.order_eta(user, items)
     if max_total is not None and total > max_total:
         raise DomainError(
@@ -90,7 +92,8 @@ def preview(
     bad = ledger.broken(checks)
     if bad and not (override_constraints and all(c.can_override for c in bad)):
         raise ledger.mismatch_error(bad)
-    rest = items[0].dish.restaurant
+    rests = cart_svc.restaurants_of(items)
+    people = planner.people_view(group, items) if group else []
     addr = user_address(user)
     acks = required_acks(user, total)
     if bad:
@@ -99,15 +102,15 @@ def preview(
     conf = OrderConfirmation(
         id="cnf_" + secrets.token_urlsafe(18),
         user_id=user.id,
-        restaurant_id=rest.id,
-        cart_hash=cart_svc.cart_hash(items),
+        restaurant_id=rests[0].id,
+        cart_hash=cart_svc.cart_hash(items, group),
         items=[line.model_dump() for line in lines],
         total=total,
         eta_minutes=eta,
         address_snapshot=addr.model_dump(),
         required_acks=[a.code for a in acks],
         constraints={"max_total": max_total, "max_eta_minutes": max_eta_minutes, "avoid_allergens": extra,
-                     "prep_minutes": prep, "travel_minutes": travel,
+                     "prep_minutes": prep, "travel_minutes": travel, "extra_fee": fee, "people": [p.model_dump() for p in people],
                      # what the user asked for and what was checked, kept with the order they approved
                      "ledger_id": entry.id if entry else None,
                      "checked": [c.model_dump(include={"kind", "value", "quote", "source", "status"}) for c in checks],
@@ -128,16 +131,19 @@ def preview(
         confirmation_id=conf.id,
         expires_at=conf.expires_at,
         expires_in_seconds=s.confirmation_ttl_seconds,
-        restaurant_id=rest.id,
-        restaurant_name=rest.name,
+        restaurant_id=rests[0].id,
+        restaurant_name=" + ".join(r.name for r in rests),
+        restaurants=[RestaurantRef(id=r.id, name=r.name) for r in rests],
         items=lines,
         total=total,
+        extra_fee=fee,
+        people=people,
         eta_minutes=eta,
         deliver_to=addr,
         required_acknowledgements=acks,
         constraints=checks,
         instructions=(
-            "Show this exact preview (items, total, ETA, address) to the user and wait for an explicit 'yes' "
+            f"Show this exact preview (items{', who gets what' if people else ''}{f', the ₹{fee} extra fare for two restaurants' if fee else ''}, total, ETA, address) to the user and wait for an explicit 'yes' "
             "in their next message before calling place_order with this confirmation_id. "
             f"It expires in {s.confirmation_ttl_seconds // 60} minutes and is invalidated if the cart changes." + ack_text
         ),
@@ -171,10 +177,12 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
         )
 
     items = cart_svc.items_for(db, user)
-    if not items or cart_svc.cart_hash(items) != conf.cart_hash:
+    group = planner.group(db, user)
+    if not items or cart_svc.cart_hash(items, group) != conf.cart_hash:
         raise DomainError("CART_CHANGED", "The cart changed after the preview. Call preview_order again and show the new preview.")
     for item in items:  # restaurant could have closed / profile changed since preview
-        cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=(conf.constraints or {}).get("avoid_allergens"))
+        cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=(conf.constraints or {}).get("avoid_allergens"),
+                                        eaters=cart_svc.eaters_of(group, item.dish_id))
     entry = ledger.active(db, user)
     if entry and entry.id != (conf.constraints or {}).get("ledger_id"):  # the user added or changed a limit since the preview
         waived = (conf.constraints or {}).get("overridden", [])   # a waiver covers that one limit, not a new one
@@ -212,6 +220,7 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
     for i in items:
         db.delete(i)
     ledger.clear(db, user, "ordered")
+    planner.close(db, user)
     db.flush()
     return order_out(db, order, now)
 
@@ -257,19 +266,27 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
         steps.append(TimelineStep(status=st, at=at, reached=status != "CANCELLED" and elapsed >= offset))
     if order.cancelled_at is not None:
         steps.append(TimelineStep(status="CANCELLED", at=as_utc(order.cancelled_at), reached=True))
-    dishes = {d.id: d for d in db.scalars(select(Dish).where(Dish.id.in_([i.dish_id for i in order.items])))}
+    dishes = {d.id: d for d in db.scalars(select(Dish).where(Dish.id.in_([i.dish_id for i in order.items])).options(selectinload(Dish.restaurant)))}
+    rests = list({dishes[i.dish_id].restaurant_id: dishes[i.dish_id].restaurant for i in order.items}.values()) or [rest]
+    conf = db.get(OrderConfirmation, order.confirmation_id)
+    people = [PersonView(**p) for p in ((conf.constraints or {}).get("people") or [])] if conf else []
     lines = [   # name and price as they were when ordered; the rest from the menu
         CartLine(dish_id=i.dish_id, name=i.name, unit_price=i.unit_price, quantity=i.quantity, line_total=i.unit_price * i.quantity,
-                 prep_minutes=dishes[i.dish_id].prep_minutes, veg_type=dishes[i.dish_id].veg_type, allergens=dishes[i.dish_id].allergens or [])
+                 prep_minutes=dishes[i.dish_id].prep_minutes, veg_type=dishes[i.dish_id].veg_type, allergens=dishes[i.dish_id].allergens or [],
+                 restaurant_name=dishes[i.dish_id].restaurant.name if len(rests) > 1 else "",
+                 for_people=[p.name for p in people if any(d.split(" × ")[-1] == i.name for d in p.dishes)])
         for i in order.items
     ]
     return OrderOut(
         order_id=order.id,
         status=status,
         restaurant_id=order.restaurant_id,
-        restaurant_name=rest.name if rest else order.restaurant_id,
+        restaurant_name=" + ".join(r.name for r in rests),
+        restaurants=[RestaurantRef(id=r.id, name=r.name) for r in rests],
         items=lines,
         total=order.total,
+        extra_fee=order.total - sum(line.line_total for line in lines),
+        people=people,
         placed_at=placed,
         eta_minutes=order.eta_minutes,
         estimated_delivery_at=placed + timedelta(minutes=order.eta_minutes / speed),

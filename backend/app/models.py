@@ -133,6 +133,22 @@ class OrderConfirmation(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class OrderPlan(Base):
+    """A planned order for several people or from two restaurants (services/planner.py). `chosen` is set once the cart is
+    filled from one of its options; from then on `people` and `assigned` say who eats what and which limits apply to whom."""
+    __tablename__ = "order_plans"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    people: Mapped[list] = mapped_column(JSON, default=list)
+    options: Mapped[list] = mapped_column(JSON, default=list)
+    assigned: Mapped[dict] = mapped_column(JSON, default=dict)      # {dish_id: {person: quantity}}
+    chosen: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Order(Base):
     __tablename__ = "orders"
     id: Mapped[str] = mapped_column(String(24), primary_key=True)
