@@ -23,6 +23,7 @@ export default function App() {
   const [cart, setCart] = useState<Cart | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [order, setOrder] = useState<Order | null>(null);
+  const [unchecked, setUnchecked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
@@ -96,6 +97,10 @@ export default function App() {
           case "tool_result":
             updateTrace((t) => ({ ...t, steps: t.steps.map((s) => (s.id === e.id ? { ...s, ok: e.ok, summary: e.summary } : s)) }));
             break;
+          case "intent":
+            setCart((c) => ({ ...(c ?? { is_empty: true, items: [], item_count: 0, total: 0, warnings: [] }), constraints: e.constraints }));
+            setUnchecked(e.not_checkable);
+            break;
           case "cart":
             setCart(e.cart);
             setPreview(null);
@@ -106,6 +111,7 @@ export default function App() {
           case "order":
             setOrder(e.order);
             setPreview(null);
+            setUnchecked([]);
             break;
           case "message":
             push({ kind: "assistant", text: e.text, quick: e.quick_replies });
@@ -145,6 +151,7 @@ export default function App() {
     setCart(null);
     setPreview(null);
     setOrder(null);
+    setUnchecked([]);
     conversationId.current = null;
   }
 
@@ -168,7 +175,7 @@ export default function App() {
       </header>
       <div className="body">
         <Chat items={items} busy={busy} onSend={send} firstName={profile.name.split(" ")[0]} />
-        <CartPanel cart={cart} preview={preview} order={order} busy={busy}
+        <CartPanel cart={cart} unchecked={unchecked} preview={preview} order={order} busy={busy}
           onConfirm={() => send("yes")} onChange={() => send("I want to change something")} onCancelOrder={cancelOrder} />
       </div>
       {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} />}

@@ -9,9 +9,10 @@ from mcp import Client
 from app import security
 from app.config import get_settings
 
-# Tools the LLM may never call directly. Placing an order happens in code,
-# only after the user says "yes" to a preview (see agent.py).
-HIDDEN_FROM_LLM = {"place_order"}
+# Tools the LLM may never call directly. Placing an order happens in code, only after the user says "yes" to
+# a preview, and the user's words are sent by code, so the LLM can't reword them (see agent.py).
+HIDDEN_FROM_LLM = {"place_order", "declare_intent"}
+HIDDEN_PARAMS = {"user_request", "override_constraints"}
 
 
 class _Bearer(httpx2.Auth):
@@ -73,7 +74,7 @@ class TwiggyMCP:
                 continue
             params = _simplify_schema(t.input_schema or {"type": "object", "properties": {}})
             params.setdefault("type", "object")
-            params.setdefault("properties", {})
+            params["properties"] = {k: v for k, v in params.get("properties", {}).items() if k not in HIDDEN_PARAMS}
             out.append({"type": "function", "function": {"name": t.name, "description": (t.description or "")[:1000], "parameters": params}})
         return out
 

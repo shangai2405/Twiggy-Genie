@@ -17,6 +17,12 @@ const SUGGESTIONS = [
   "Kuch chatpata street food mangwa do",
 ];
 
+/** Steps the app takes itself, so the LLM can't skip or reword them. */
+const CODE_TAG: Record<string, string> = {
+  place_order: "by app, after your yes",
+  declare_intent: "by app, your exact words",
+};
+
 function argText(args: Record<string, unknown>) {
   const s = Object.entries(args)
     .filter(([, v]) => v !== null && v !== undefined && v !== "")
@@ -40,7 +46,7 @@ function Trace({ item }: { item: Extract<ChatItem, { kind: "trace" }> }) {
           {item.steps.map((s) => (
             <li key={s.id} className={s.ok === undefined ? "run" : s.ok ? "ok" : "bad"}>
               <code>{s.name}</code>
-              {s.by === "code" && <span className="tag">by app, after your yes</span>}
+              {s.by === "code" && <span className="tag">{CODE_TAG[s.name] ?? "by app"}</span>}
               <span className="args">{argText(s.args)}</span>
               {s.summary && <div className="sum">{s.ok ? "→ " : "✋ "}{s.summary}</div>}
             </li>

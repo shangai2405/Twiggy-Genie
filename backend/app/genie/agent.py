@@ -5,7 +5,10 @@ never be left to a model:
   * place_order is not among the LLM's tools. An order is placed only here,
     when the user's own message is an explicit "yes" to a pending preview.
   * Totals above ₹2,000 / over budget get one more explicit question first.
-  * At most one clarifying question per request (ask_user is capped).
+  * At most one clarifying question per request (ask_user is capped), and none when the request says enough
+    and a safe match was found (policy.should_act).
+  * The user's exact words go to the server's intent ledger from here. The LLM can't reword or skip them.
+  * Going past a limit the user stated takes a preview that says so, plus an explicit second yes.
   * cancel_order runs only if the user's current message asks to cancel.
 """
 import json
@@ -23,13 +26,16 @@ from app.db import session_scope
 from app.genie import policy
 from app.genie.llm import LLM, Usage
 from app.genie.mcp_client import TwiggyMCP
-from app.genie.prompts import ASK_USER_TOOL, render_system
+from app.genie.prompts import ASK_USER_TOOL, limits_note, render_system
 from app.models import ChatMessage, Conversation, User, utcnow
+from app.services import intent
 
 log = logging.getLogger("twiggy.genie")
 
 CART_MUTATING = {"add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart"}
 MAX_TOOL_TEXT = 6000
+ACT_NOW = ("the request says enough and you found dishes that fit. Pick the best one that matches what they asked for, add it and "
+           "call preview_order. The preview already lets the user say yes or change it.")
 
 
 def _new_id(prefix: str) -> str:
@@ -41,9 +47,32 @@ def _trim(data: Any, limit: int = MAX_TOOL_TEXT) -> str:
     return text if len(text) <= limit else text[:limit] + "...(truncated)"
 
 
+def _pick(row: dict, *keys: str) -> dict:
+    return {k: row[k] for k in keys if row.get(k) not in (None, "", [], {})}
+
+
+def _for_llm(name: str, data: Any) -> Any:
+    """The part of a tool result the LLM needs, explanations first. Full results are often longer than MAX_TOOL_TEXT, and
+    cutting them there lost the end: why nothing matched, and the last dishes of a menu. Search results leave out the merchant
+    descriptions altogether: Genie doesn't need them to choose, and they are where injected text lives."""
+    if not isinstance(data, dict):
+        return data
+    dish = ("id", "name", "price", "eta_minutes", "spice_level", "rating", "veg_type")
+    if name == "search_restaurants":
+        return {**_pick(data, "note", "excluded_dish_counts", "total_restaurants"), "restaurants": [
+            {**_pick(r, "id", "name", "cuisine", "rating", "eta_minutes"), "matching_dishes": [_pick(d, *dish) for d in r["matching_dishes"]]}
+            for r in data["restaurants"]]}
+    if name == "get_menu":
+        return {**_pick(data, "note", "hidden_unsafe_count"),
+                "restaurant": _pick(data["restaurant"], "id", "name", "cuisine", "rating", "merchant_description"),
+                "dishes": [_pick(d, *dish) for d in data["dishes"]]}
+    return data
+
+
 def _summarize(name: str, ok: bool, data: Any) -> str:
-    if not ok:
-        return str(data)[:240]
+    if not ok:   # the reason in full sentences, without the machine-readable part
+        text = str(data).split(" | details=")[0]
+        return text if len(text) <= 240 else text[:240].rsplit(". ", 1)[0].rstrip(".") + "."
     if not isinstance(data, dict):
         return "ok"
     if name == "search_restaurants":
@@ -51,12 +80,34 @@ def _summarize(name: str, ok: bool, data: Any) -> str:
     if name == "get_menu":
         return f"{len(data.get('dishes', []))} dishes shown, {data.get('hidden_unsafe_count', 0)} hidden as unsafe"
     if name in CART_MUTATING or name == "view_cart":
-        return "cart empty" if data.get("is_empty") else f"{data.get('item_count')} items · ₹{data.get('total')}"
+        return "cart empty" if data.get("is_empty") else f"{data.get('item_count')} item{'s' if data.get('item_count') != 1 else ''} · ₹{data.get('total')}"
     if name == "preview_order":
         return f"₹{data.get('total')} · ETA {data.get('eta_minutes')} min · needs yes"
     if name in ("track_order", "cancel_order", "place_order"):
         return f"{data.get('order_id')} · {data.get('status')}"
+    if name == "declare_intent":
+        said = [c["label"] for c in data.get("understood", []) if c["source"] == "user_words"]
+        cant = [f"can't check: {x}" for x in data.get("not_checkable", [])]
+        return " · ".join(said + cant) or "no limits in this message"
     return "ok"
+
+
+def _error_details(error: Any) -> dict:
+    """The JSON part of a tool error: 'CODE: message | details={...}'."""
+    try:
+        return json.loads(str(error).split("| details=", 1)[1])
+    except (IndexError, ValueError):
+        return {}
+
+
+def _hits(search: dict) -> list[dict]:
+    return [{"dish": d["name"], "cuisine": r["cuisine"], "restaurant": r["name"]}
+            for r in search.get("restaurants", []) for d in r.get("matching_dishes", [])]
+
+
+def _exceeded(preview: dict) -> list[dict]:
+    """Limits from the user's words that this (overridden) preview goes past."""
+    return [c for c in preview.get("constraints", []) if c["status"] == "broken" and c["strength"] == "hard" and c["source"] != "profile"]
 
 
 def _preview_text(p: dict) -> str:
@@ -64,18 +115,20 @@ def _preview_text(p: dict) -> str:
     text = (
         f"Here's your order from **{p['restaurant_name']}**:\n" + "\n".join(lines)
         + f"\n**Total ₹{p['total']}** · arrives in ~{p['eta_minutes']} min · to {p['deliver_to']['line']}\n"
-        "Reply **yes** to place it, or tell me what to change."
+        + "".join(f"⚠️ You said “{c['quote']}”, but {c['detail']}.\n" for c in _exceeded(p))
+        + "Reply **yes** to place it, or tell me what to change."
     )
     return text
 
 
 def _ack_question(pending: dict, budget: int, threshold: int) -> str:
-    reasons = []
+    reasons = [f"past the limit you gave (“{q}”)" for q in pending.get("exceeds", [])]
     if "HIGH_VALUE" in pending["required_acks"]:
         reasons.append(f"above ₹{threshold:,}")
     if "OVER_BUDGET" in pending["required_acks"]:
         reasons.append(f"over your usual budget of ₹{budget:,}")
-    return (f"Just to double-check: this order is **₹{pending['total']:,}**, {' and '.join(reasons)}. "
+    listed = ", ".join(reasons[:-1]) + " and " + reasons[-1] if len(reasons) > 1 else "".join(reasons)
+    return (f"Just to double-check: this order is **₹{pending['total']:,}**, {listed}. "
             "Reply **yes** again to confirm you want to spend that, or tell me what to change.")
 
 
@@ -196,6 +249,7 @@ class Genie:
                 state["pending"] = None
                 state["clarify_used"] = False
                 if ok:
+                    state["limits"] = None
                     state["last_order_id"] = data["order_id"]
                     msg = (f"Order placed! 🎉 **{data['order_id']}** from {data['restaurant_name']} · ₹{data['total']} · "
                            f"arriving in ~{data['eta_minutes']} min. I'll keep you posted here.")
@@ -225,11 +279,47 @@ class Genie:
             if pending:
                 system += ("\n\nNOTE: a preview is waiting for the user's yes (total ₹%s). The user replied with something "
                            "else, so handle their message; if you change the cart, call preview_order again." % pending.get("total"))
+            # ---------------- the user's own words, sent by code ----------------
+            parsed = intent.parse(text)
+            last_reply = next((m.get("content") or "" for m in reversed(history) if m.get("role") == "assistant" and m.get("content")), "")
+            answering = bool(state.get("clarify_used") or pending or last_reply.rstrip().endswith("?"))
+            limits = state.get("limits") or {}
+            in_force: list[dict] = limits["said"] if limits and limits["until"] > time.time() else []
+            if parsed.constraints or parsed.releases or parsed.loosen or parsed.unchecked or (
+                    in_force and not parsed.is_followup and not answering):   # a new request resets old limits
+                args = {"user_request": text, **({"continues_previous": True} if answering else {})}
+                call_id = _new_id("t_")
+                yield {"type": "tool_call", "id": call_id, "name": "declare_intent", "args": args, "by": "code"}
+                ok, data = await mcp.call("declare_intent", args)
+                tool_calls += 1
+                yield {"type": "tool_result", "id": call_id, "name": "declare_intent", "ok": ok,
+                       "summary": _summarize("declare_intent", ok, data), "data": data if ok else None}
+                if ok:
+                    in_force = [c for c in data["understood"] if c["source"] == "user_words"]
+                    state["limits"] = {"said": in_force, "until": time.time() + self.s.intent_ttl_seconds}
+                    yield {"type": "intent", "constraints": data["understood"], "not_checkable": data["not_checkable"]}
+                    system += limits_note([], data["not_checkable"])
+            system += limits_note(in_force, [])
+            enforced = {c["kind"] for c in in_force}
+            said_now = {c.kind for c in parsed.constraints}
+
             messages = [{"role": "system", "content": system}] + self._llm_history(history, self.s.genie_history_messages) + [
                 {"role": "user", "content": text}]
             tools = mcp.openai_tools() + [ASK_USER_TOOL]
             final_text, ui = None, {}
-            stop = False
+            stop = nudged = cart_changed = False
+            hits: list[dict] = []        # safe dishes found this turn
+            mismatches = 0
+
+            def show_preview(data: dict, lead: str = "") -> tuple[str, dict]:
+                state["pending"] = {"confirmation_id": data["confirmation_id"], "total": data["total"],
+                                    "required_acks": [a["code"] for a in data.get("required_acknowledgements", [])],
+                                    "exceeds": [c["quote"] for c in _exceeded(data)],
+                                    "ack_asked": False, "acks_confirmed": False}
+                state["clarify_used"] = False
+                return (lead.strip() + "\n\n" if lead.strip() else "") + _preview_text(data), \
+                    {"preview": data, "quick_replies": ["Yes, place it", "Change something"]}
+
             for _step in range(self.s.genie_max_steps):
                 try:
                     msg = await self.llm.chat(messages, tools, usage)
@@ -245,6 +335,12 @@ class Genie:
                 calls = msg.get("tool_calls") or []
                 if not calls:
                     final_text = msg.get("content") or ""
+                    if "?" in final_text and not nudged and not cart_changed and policy.should_act(text, parsed, hits):
+                        # "Shall I add it to your cart?" is a needless round trip: the preview is that question.
+                        nudged, final_text = True, None
+                        new_msgs.pop()
+                        messages.append({"role": "user", "content": f"(From the app, not the user) Don't ask: {ACT_NOW}"})
+                        continue
                     break
                 for tc in calls:
                     name = tc["function"]["name"]
@@ -259,9 +355,15 @@ class Genie:
                         args = json.loads(tc["function"].get("arguments") or "{}")
                     except ValueError:
                         args = {}
+                    if name == "preview_order":   # the server reads these from the user's words; a second-hand copy can only be wrong
+                        for kind, arg in (("max_total", "max_total"), ("max_eta", "max_eta_minutes")):
+                            if kind in enforced or (arg == "max_total" and args.get(arg) == budget):
+                                args.pop(arg, None)
                     yield {"type": "tool_call", "id": tc["id"], "name": name, "args": args, "by": "llm"}
                     if name == "ask_user":
-                        if state.get("clarify_used"):
+                        if not cart_changed and policy.should_act(text, parsed, hits):
+                            ok, data = False, f"REFUSED: no question needed, {ACT_NOW}"
+                        elif state.get("clarify_used"):
                             ok, data = False, "REFUSED: you already asked one clarifying question for this request. Act on the most reasonable interpretation and say what you assumed."
                         else:
                             state["clarify_used"] = True
@@ -278,20 +380,31 @@ class Genie:
                         tool_calls += 1
                     yield {"type": "tool_result", "id": tc["id"], "name": name, "ok": ok,
                            "summary": _summarize(name, ok, data), "data": data if ok and name != "search_restaurants" else None}
-                    tool_msg = {"role": "tool", "tool_call_id": tc["id"], "content": _trim(data if ok else f"ERROR {data}")}
+                    tool_msg = {"role": "tool", "tool_call_id": tc["id"], "content": _trim(_for_llm(name, data) if ok else f"ERROR {data}")}
                     messages.append(tool_msg)
                     new_msgs.append(tool_msg)
+                    if ok and name == "search_restaurants":
+                        hits += _hits(data)
                     if ok and (name in CART_MUTATING or name == "view_cart"):
                         if name in CART_MUTATING:
                             state["pending"] = None  # any cart change invalidates the old preview
+                            cart_changed = True
                         yield {"type": "cart", "cart": data}
+                    if not ok and name == "preview_order" and str(data).startswith("CONSTRAINT_MISMATCH"):
+                        mismatches += 1
+                        broken = _error_details(data).get("broken", [])
+                        # A limit from this message is the LLM's to respect: it gets the refusal and picks something else.
+                        # A limit from earlier, broken by the user's own edit ("make it two"), is theirs to decide about.
+                        users_call = not {b["kind"] for b in broken} & said_now or mismatches > 1
+                        if broken and all(b["can_override"] for b in broken) and users_call:
+                            args, call_id = {"override_constraints": True}, _new_id("t_")
+                            yield {"type": "tool_call", "id": call_id, "name": name, "args": args, "by": "code"}
+                            ok, data = await mcp.call(name, args)
+                            tool_calls += 1
+                            yield {"type": "tool_result", "id": call_id, "name": name, "ok": ok,
+                                   "summary": _summarize(name, ok, data), "data": data if ok else None}
                     if ok and name == "preview_order":
-                        state["pending"] = {"confirmation_id": data["confirmation_id"], "total": data["total"],
-                                            "required_acks": [a["code"] for a in data.get("required_acknowledgements", [])],
-                                            "ack_asked": False, "acks_confirmed": False}
-                        state["clarify_used"] = False
-                        final_text = ((msg.get("content") or "").strip() + "\n\n" if msg.get("content") else "") + _preview_text(data)
-                        ui = {"preview": data, "quick_replies": ["Yes, place it", "Change something"]}
+                        final_text, ui = show_preview(data, msg.get("content") or "")
                         yield {"type": "preview", "preview": data}
                         stop = True
                     if ok and name in ("track_order", "cancel_order"):

@@ -320,3 +320,147 @@ def test_all_models_busy_fails_fast_with_clear_message(monkeypatch):
     with pytest.raises(LLMUnavailable, match="busy"):
         asyncio.run(llm.chat([{"role": "user", "content": "hi"}], [], Usage()))
     assert tried == ["a", "b", "a", "b"]  # one attempt per model per round, no long waits
+
+
+# ------------------------------------------------------------------ the intent ledger inside Genie
+def add_first(cid="c2", pick=lambda dishes: dishes[0]):
+    """Adds a dish from the last search result."""
+    def step(m, t):
+        dishes = [d for r in last_tool(m)["restaurants"] for d in r["matching_dishes"]]
+        return call("add_to_cart", {"dish_id": pick(dishes)["id"]}, cid)(m, t)
+    return step
+
+
+def kinds(events, etype="tool_call"):
+    return [(e["name"], e["by"]) for e in events if e["type"] == etype]
+
+
+def reply(events):
+    return next(e["text"] for e in events if e["type"] == "message")
+
+
+def test_llm_never_sees_the_ledger_controls(live_server, make_user):
+    uid = make_user(diet="nonveg")
+    seen = {}
+
+    def spy(m, t):
+        seen.update({x["function"]["name"]: set(x["function"]["parameters"]["properties"]) for x in t})
+        return {"role": "assistant", "content": "Hello."}
+
+    run_turn(Genie(llm=FakeLLM([spy])), uid, "hi")
+    assert "declare_intent" not in seen and "place_order" not in seen
+    assert all(not {"user_request", "override_constraints"} & params for params in seen.values())
+
+
+def test_careless_llm_is_held_to_the_users_words(live_server, make_user):
+    """The LLM ignores 'under 300' and adds a ₹343 dish. The server refuses, and the LLM has to find another."""
+    uid = make_user(diet="nonveg", budget=5000)
+    refused = {}
+
+    def recover(m, t):
+        refused["text"] = m[-1]["content"]
+        return call("clear_cart", {}, "c4")(m, t)
+
+    llm = FakeLLM([call("add_to_cart", {"dish_id": "D0001"}, "c2"), call("preview_order", {"max_total": 9999}, "c3"), recover,
+                   call("search_restaurants", {}, "c5"), add_first("c6"), call("preview_order", {}, "c7")])
+    ev = run_turn(Genie(llm=llm), uid, "order me dinner under 300")
+    assert kinds(ev)[0] == ("declare_intent", "code")
+    assert "CONSTRAINT_MISMATCH" in refused["text"] and "under 300" in refused["text"]
+    assert next(e for e in ev if e["type"] == "preview")["preview"]["total"] <= 300
+
+
+def test_users_own_edit_past_the_limit_needs_two_yeses(live_server, make_user):
+    uid = make_user(diet="nonveg", budget=5000)
+    llm = FakeLLM([call("search_restaurants", {"query": "dosa"}), add_first(), call("preview_order", {}, "c3")])
+    genie = Genie(llm=llm)
+    ev = run_turn(genie, uid, "a dosa under 400")
+    conv = ev[0]["id"]
+    item = next(e for e in ev if e["type"] == "preview")["preview"]["items"][0]
+    double = item["unit_price"] * 2
+    assert double > 400
+
+    llm.steps = [call("update_cart_item", {"dish_id": item["dish_id"], "quantity": 2}, "d1"), call("preview_order", {}, "d2")]
+    ev = run_turn(genie, uid, "make it two", conv)
+    assert ("preview_order", "code") in kinds(ev)                      # shown to the user with the warning, not refused
+    assert "You said “under 400”" in reply(ev) and f"₹{double}" in reply(ev)
+    ev = run_turn(genie, uid, "yes", conv)                             # first yes: asked again, nothing placed
+    assert "past the limit you gave (“under 400”)" in reply(ev) and "order" not in [e["type"] for e in ev]
+    ev = run_turn(genie, uid, "yes", conv)
+    order = next(e for e in ev if e["type"] == "order")["order"]
+    assert order["total"] == double
+
+
+def test_answer_to_a_question_keeps_the_limit(live_server, make_user):
+    """'You choose' or 'South Indian' answers Genie; it isn't a new request that forgets 'under 250'."""
+    uid = make_user(diet="nonveg", budget=5000)
+    llm = FakeLLM([call("ask_user", {"question": "What kind of food?", "options": ["South Indian", "Chinese"]})])
+    genie = Genie(llm=llm)
+    ev = run_turn(genie, uid, "something nice under 250")
+    conv = ev[0]["id"]
+    for answer in ("South Indian, no dairy", "you choose"):
+        llm.steps = [call("add_to_cart", {"dish_id": "D0001"}, "e1"), call("preview_order", {}, "e2"), say("Nothing fits.")]
+        ev = run_turn(genie, uid, answer, conv)
+        bad = [e for e in ev if e["type"] == "tool_result" and not e["ok"]]
+        assert bad and "under 250" in " ".join(e["summary"] for e in bad), answer
+
+
+def test_no_needless_question_when_the_request_is_clear(live_server, make_user):
+    """Baseline failure: 'jain food, gluten free' found dishes and still asked which one. Both ways of asking are stopped."""
+    uid = make_user(diet="jain", allergens=["gluten"], city="Bengaluru", budget=5000)
+    asks = [call("ask_user", {"question": "Which one?", "options": ["A", "B"]}, "a1"), say("I found some great options. Shall I add one?")]
+    for ask in asks:
+        llm = FakeLLM([call("search_restaurants", {}), ask, lambda m, t: call("add_to_cart", {"dish_id": json.loads(
+            next(x for x in m if x["role"] == "tool")["content"])["restaurants"][0]["matching_dishes"][0]["id"]}, "a2")(m, t),
+            call("preview_order", {}, "a3")])
+        genie = Genie(llm=llm)
+        ev = run_turn(genie, uid, "jain food, gluten free")
+        assert "preview" in [e["type"] for e in ev] and "Reply **yes**" in reply(ev)
+        assert "Shall I add" not in reply(ev)
+        llm.steps = [lambda m, t: _assert_valid_history(m[1:]) or {"role": "assistant", "content": "ok"}]
+        run_turn(genie, uid, "thanks, one moment", ev[0]["id"])        # the replayed history is still well-formed
+
+
+def test_justified_questions_still_get_through(live_server, make_user):
+    vague = make_user(diet="veg", budget=5000)
+    ask = call("ask_user", {"question": "What are you in the mood for?", "options": ["Dosa", "Chaat"]}, "q1")
+    ev = run_turn(Genie(llm=FakeLLM([call("search_restaurants", {}), ask])), vague, "something nice")
+    assert reply(ev) == "What are you in the mood for?"
+    allergic = make_user(diet="nonveg", allergens=["egg"], budget=5000)  # what they named isn't safe for them
+    ev = run_turn(Genie(llm=FakeLLM([call("search_restaurants", {"query": "fried rice"}),
+                                     say("Egg fried rice isn't safe with your allergy. Would Schezwan fried rice do?")])), allergic, "egg fried rice please")
+    assert "isn't safe" in reply(ev)
+
+
+def test_new_request_forgets_the_old_budget(live_server, make_user):
+    uid = make_user(diet="nonveg", budget=5000)
+    llm = FakeLLM([say("Nothing fits.")])
+    genie = Genie(llm=llm)
+    conv = run_turn(genie, uid, "a brownie under 60")[0]["id"]
+    llm.steps = [call("add_to_cart", {"dish_id": "D0001"}, "n1"), call("preview_order", {}, "n2")]
+    ev = run_turn(genie, uid, "I want chettinad chicken", conv)
+    assert "preview" in [e["type"] for e in ev]
+
+
+# ------------------------------------------------------------------ the chat stream always finishes
+def _chat(base, message="hi"):
+    import httpx
+
+    from tests.test_api_mcp import _eval_token
+    r = httpx.post(f"{base}/api/genie/chat", json={"message": message}, timeout=30,
+                   headers={"Authorization": f"Bearer {_eval_token(base)}"})
+    return [json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:")]
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError(), RuntimeError("boom"),
+                                     BaseExceptionGroup("tg", [asyncio.CancelledError()])])
+def test_an_interrupted_turn_tells_the_user(live_server, monkeypatch, failure):
+    """Baseline intent 1: the reply stopped after one tool call, with no message and no error."""
+    class Interrupted:
+        async def turn(self, *_):
+            yield {"type": "tool_call", "id": "1", "name": "search_restaurants", "args": {}, "by": "llm"}
+            raise failure
+
+    monkeypatch.setattr("app.api.genie_routes.Genie", Interrupted)
+    ev = _chat(live_server)
+    assert [e["type"] for e in ev] == ["tool_call", "error"]
+    assert ev[-1]["message"]

@@ -1,6 +1,17 @@
 // Small typed client for the Twiggy REST API + SSE streams.
 
 export type CartLine = { dish_id: string; name: string; unit_price: number; quantity: number; line_total: number };
+/** One limit in force: from the user's own words, or from their profile. */
+export type Constraint = {
+  kind: string;
+  value: number | string;
+  label: string;
+  quote: string;
+  source: "user_words" | "agent" | "profile";
+  strength: "hard" | "soft";
+  status: "ok" | "broken" | "waiting";
+  detail: string;
+};
 export type Cart = {
   is_empty: boolean;
   restaurant_id?: string | null;
@@ -10,6 +21,7 @@ export type Cart = {
   total: number;
   eta_minutes?: number | null;
   warnings: string[];
+  constraints?: Constraint[];
 };
 export type Preview = {
   confirmation_id: string;
@@ -48,6 +60,7 @@ export type GenieEvent =
   | { type: "conversation"; id: string }
   | { type: "tool_call"; id: string; name: string; args: Record<string, unknown>; by: "llm" | "code" }
   | { type: "tool_result"; id: string; name: string; ok: boolean; summary: string }
+  | { type: "intent"; constraints: Constraint[]; not_checkable: string[] }
   | { type: "cart"; cart: Cart }
   | { type: "preview"; preview: Preview }
   | { type: "order"; order: Order }

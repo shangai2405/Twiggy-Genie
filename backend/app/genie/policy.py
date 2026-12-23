@@ -3,8 +3,11 @@
 - Is this message an explicit "yes" to a pending preview? (only then do we place)
 - Is it a "no"?
 - Did the user ask to cancel an order in *this* message? (only then may cancel_order run)
+- Is a question to the user justified, or is there enough to act on?
 """
 import re
+
+from app.services.intent import ParsedIntent
 
 _AFFIRM = [
     r"yes", r"y", r"yeah", r"yep", r"yup", r"ya", r"yess+", r"sure", r"ok", r"okay", r"okk+", r"k",
@@ -51,3 +54,27 @@ def classify_reply(text: str) -> str:
 
 def asks_to_cancel(text: str) -> bool:
     return bool(_CANCEL_RE.search(text or ""))
+
+
+_BROWSE_RE = re.compile(r"\?|\b(?:show|list|menu|what|which|suggest|ideas?|tell me|compare|kya|dikhao|dikha|batao|bata|konsa|kaunsa)\b", re.I)
+_ORDER_RE = re.compile(r"\b(?:order|get me|bring|buy|i want|i need|i'd like|give me|mangwa\w*|manga\w*|bhej\w*|chahiye)\b", re.I)
+
+
+def _covers(words: list[str], hit: dict) -> bool:
+    """Does this search hit match every dish, cuisine or restaurant word the user used?"""
+    name = f"{hit['dish']} {hit['cuisine']} {hit['restaurant']}".lower()
+    return all((w[:-1] if w.endswith("s") and len(w) > 4 else w) in name for w in words)
+
+
+def should_act(text: str, parsed: ParsedIntent, hits: list[dict]) -> bool:
+    """True when a question would only slow the user down: the request says enough, and a safe match was found.
+
+    `hits` are this turn's safe search results. The preview is itself a question ("reply yes, or tell me what to
+    change"), so "shall I add it?" first is one round trip too many. Asking stays right when the request is empty
+    ("something nice"), when what they named isn't available or isn't safe for them, or when they're browsing.
+    """
+    if not hits or parsed.is_followup or (_BROWSE_RE.search(text) and not _ORDER_RE.search(text)):
+        return False
+    if parsed.food_words:
+        return any(_covers(parsed.food_words, h) for h in hits)
+    return bool(parsed.constraints or parsed.hints)

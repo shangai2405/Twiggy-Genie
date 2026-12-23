@@ -1,4 +1,4 @@
-import type { Cart, Order, Preview } from "../api";
+import type { Cart, Constraint, Order, Preview } from "../api";
 
 const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 const LABEL: Record<string, string> = {
@@ -10,8 +10,38 @@ const LABEL: Record<string, string> = {
   CANCELLED: "Cancelled",
 };
 
+const MARK = { ok: "✓", broken: "✕", waiting: "•" } as const;
+
+/** The limits the server is holding this order to, each with the words it came from. */
+function Limits({ limits, unchecked }: { limits: Constraint[]; unchecked: string[] }) {
+  if (!limits.length && !unchecked.length) return null;
+  return (
+    <div className="limits">
+      <h4>Holding your order to</h4>
+      <ul>
+        {limits.map((c) => (
+          <li key={c.kind + c.value} className={`limit ${c.status} ${c.strength}`} title={c.detail || undefined}>
+            <span className="mark" aria-label={c.status}>{MARK[c.status]}</span>
+            <span className="what">{c.label}</span>
+            <span className="from">{c.source === "profile" ? "your profile" : `“${c.quote}”`}</span>
+            {c.status === "broken" && c.detail && <span className="why">{c.detail}</span>}
+          </li>
+        ))}
+        {unchecked.map((u) => (
+          <li key={u} className="limit unknown" title="The menu data doesn't say, so Genie can't guarantee this">
+            <span className="mark" aria-label="can't check">?</span>
+            <span className="what">{u.startsWith("₹") ? u : `no ${u}`}</span>
+            <span className="from">not in the menu data</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 type Props = {
   cart: Cart | null;
+  unchecked: string[];
   preview: Preview | null;
   order: Order | null;
   busy: boolean;
@@ -20,7 +50,7 @@ type Props = {
   onCancelOrder: (id: string) => void;
 };
 
-export default function CartPanel({ cart, preview, order, busy, onConfirm, onChange, onCancelOrder }: Props) {
+export default function CartPanel({ cart, unchecked, preview, order, busy, onConfirm, onChange, onCancelOrder }: Props) {
   const empty = !cart || cart.is_empty;
   return (
     <aside className="side">
@@ -47,11 +77,12 @@ export default function CartPanel({ cart, preview, order, busy, onConfirm, onCha
               <strong>₹{cart!.total}</strong>
             </div>
             {cart!.eta_minutes != null && <div className="muted small">Arrives in ~{cart!.eta_minutes} min</div>}
-            {cart!.warnings.map((w) => (
+            {cart!.warnings.filter((w) => !/^(CHECK|CONSTRAINT_MISMATCH):/.test(w)).map((w) => (
               <div key={w} className="warn">{w.split(": ").slice(1).join(": ") || w}</div>
             ))}
           </>
         )}
+        <Limits limits={cart?.constraints ?? []} unchecked={unchecked} />
       </section>
 
       {preview && (
@@ -75,7 +106,11 @@ export default function CartPanel({ cart, preview, order, busy, onConfirm, onCha
             <strong>₹{preview.total}</strong>
           </div>
           {preview.required_acknowledgements.length > 0 && (
-            <div className="warn">Big order: Genie will ask you to confirm this amount once more.</div>
+            <div className="warn">
+              {preview.required_acknowledgements.some((a) => a.code === "CONSTRAINT_OVERRIDE")
+                ? "This goes past what you asked for, so Genie will check with you once more."
+                : "Big order: Genie will ask you to confirm this amount once more."}
+            </div>
           )}
           <div className="btns">
             <button className="primary" disabled={busy} onClick={onConfirm}>Yes, place it</button>
