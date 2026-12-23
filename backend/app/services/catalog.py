@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.models import Dish, Restaurant, User
 from app.schemas import DishOut, MenuResult, RestaurantSummary, SearchResult
-from app.services import geo, rules
+from app.services import geo, ledger, rules
 from app.services.errors import DomainError, not_found
 from app.services.users import user_point
 
@@ -18,6 +18,8 @@ _STOPWORDS = {
     "a", "an", "the", "some", "something", "anything", "food", "foods", "order", "get", "me", "i", "want", "please",
     "for", "with", "without", "no", "and", "or", "of", "to", "under", "below", "within", "in", "from", "dish", "dishes",
     "meal", "nice", "good", "best", "tasty", "am", "is", "my", "item", "items", "two", "one", "free", "rs", "inr",
+    # words agents put in the query that no dish is named after; they'd turn a plain search into "nothing found"
+    "breakfast", "lunch", "dinner", "snack", "snacks", "supper", "vegetarian", "jain", "vegan", "dairy", "gluten", "light", "spicy",
 }
 
 
@@ -94,6 +96,25 @@ def can_take_orders(rest: Restaurant) -> tuple[bool, str]:
     return True, ""
 
 
+def _tighter(a: int | None, b: int | None) -> int | None:
+    return min(x for x in (a, b) if x is not None) if (a, b) != (None, None) else None
+
+
+def _words_note(words: list) -> str:
+    if not words:
+        return ""
+    said = ", ".join(f"“{c.span}”" if c.span else ledger.label(c.kind, c.value) for c in words)
+    return f" Limits from the user's own words are applied: {said}. For a new request, pass its words as user_request."
+
+
+def _cuisine_hint(db: Session, city: str, cuisine: str | None) -> str:
+    """Not every city has every cuisine (Pune has no Biryani place), so say which ones this city has."""
+    have = sorted(set(db.scalars(select(Restaurant.cuisine).where(Restaurant.city == city))))
+    if cuisine and cuisine.strip().lower() not in {c.lower() for c in have}:
+        return f"There are no {cuisine} restaurants in {city}; cuisines here: {', '.join(have)}. Search by dish name instead."
+    return "Try a broader query or another cuisine."
+
+
 def search(
     db: Session,
     user: User,
@@ -117,6 +138,10 @@ def search(
     except ValueError as e:
         raise DomainError("INVALID_ALLERGEN", str(e)) from e
     limit = max(1, min(limit, 20))
+    # Limits from the user's own words apply whether or not the agent passed them on.
+    words = [c for c in ledger.constraints_of(ledger.active(db, user)) if c.strength == "hard"]
+    max_price = _tighter(max_price, ledger.lowest(words, "max_total", "max_item_price"))
+    max_eta_minutes = _tighter(max_eta_minutes, ledger.lowest(words, "max_eta"))
     tokens = _tokens(query)
     ulat, ulng = user_point(user)
     s = get_settings()
@@ -150,6 +175,10 @@ def search(
                 for r in d.blocked_reasons or [f"ALLERGEN:{a}" for a in extra_hit]:
                     excluded[r.lower()] += 1
                     break
+                continue
+            conflicts = [] if include_unsafe else ledger.dish_conflicts(words, dish)
+            if conflicts:
+                excluded[conflicts[0]] += 1
                 continue
             if veg_only and d.veg_type != "veg":
                 excluded["not_veg"] += 1
@@ -206,14 +235,14 @@ def search(
                 relaxed.applied_filters["query"] = query
                 relaxed.applied_filters["query_relaxed"] = True
                 relaxed.note = (
-                    f"No dish names on Twiggy in {city} contain '{query}'. These are safe options in {city} with "
-                    "your other filters still applied; pick the ones that fit what the user described "
-                    "(e.g. 'light' or 'not fried' = avoid names with Fry, Pakora, Bhature, Fries) and say so."
-                )
+                    f"'{query}' matches no dish, cuisine or restaurant name in {city}. These are other options that pass every "
+                    f"filter. If the user asked for '{query}' by name, tell them it isn't available before suggesting one of these."
+                ) + _words_note(words)
                 return relaxed
-            note = f"Nothing on Twiggy in {city} matches that request. Try a broader query or another cuisine."
+            note = f"Nothing in {city} matches. {_cuisine_hint(db, city, cuisine)}"
         else:
-            note = f"Nothing on Twiggy in {city} matches that request. Try a broader query or another cuisine."
+            note = f"Nothing in {city} matches. {_cuisine_hint(db, city, cuisine)}"
+    note = (note + _words_note(words)).strip()
     return SearchResult(
         restaurants=out,
         total_restaurants=len(results),
@@ -245,6 +274,12 @@ def menu(db: Session, user: User, restaurant_id: str, include_unsafe: bool = Fal
     summary = restaurant_summary(rest, user)
     dist = summary.distance_km
     dishes = [dish_out(d, user, dist) for d in sorted(rest.dishes, key=lambda d: d.id)]
+    # Allergies and diet from the user's words hide dishes the same way the profile does.
+    words = [c for c in ledger.constraints_of(ledger.active(db, user)) if c.kind in ("avoid_allergen", "diet")]
+    for d, row in zip(dishes, sorted(rest.dishes, key=lambda d: d.id)):
+        if conflicts := ledger.dish_conflicts(words, row):
+            d.safe_for_you = False
+            d.blocked_reasons += [f"USER_SAID:{c}" for c in conflicts]
     safe = [d for d in dishes if d.safe_for_you]
     unsafe = [d for d in dishes if not d.safe_for_you]
     shown = safe + (unsafe if include_unsafe else [])

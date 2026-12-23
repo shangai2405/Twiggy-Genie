@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     high_value_threshold: int = 2000          # ₹; above this an extra confirmation is required
     max_item_quantity: int = 20
     confirmation_ttl_seconds: int = 300       # preview → place window
+    intent_ttl_seconds: int = 1800            # how long the limits in a request stay in force without an order
     rider_speed_kmph: float = 20.0            # average city rider speed
     handoff_minutes: int = 4                  # pickup + handover buffer
     delivery_radius_km: float = 25.0          # beyond this a restaurant can't deliver to you

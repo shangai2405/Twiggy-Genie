@@ -100,6 +100,21 @@ class CartItem(Base):
     dish: Mapped[Dish] = relationship()
 
 
+class IntentLedger(Base):
+    """What the user asked for, read from their own words (services/intent.py). One active row per user:
+    it is superseded by the next request, cleared by an order, and expires on its own."""
+    __tablename__ = "intent_ledger"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    request_text: Mapped[str] = mapped_column(Text)
+    constraints: Mapped[list] = mapped_column(JSON, default=list)   # [{kind, value, span, strength, source}]
+    unchecked: Mapped[list] = mapped_column(JSON, default=list)     # said, but the menu data can't verify it
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleared_reason: Mapped[str] = mapped_column(String(32), default="")
+
+
 class OrderConfirmation(Base):
     """Created by preview_order, consumed (once) by place_order."""
     __tablename__ = "order_confirmations"

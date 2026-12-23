@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.models import CartItem, Dish, User
 from app.schemas import CartLine, CartView
-from app.services import catalog, geo, rules
+from app.services import catalog, geo, ledger, rules
 from app.services.errors import DomainError, not_found
 from app.services.users import user_point
 
@@ -115,7 +115,7 @@ def order_eta(user: User, items: list[CartItem]) -> tuple[int, int, int]:
 def view(db: Session, user: User) -> CartView:
     items = _items(db, user)
     if not items:
-        return CartView(is_empty=True)
+        return CartView(is_empty=True, constraints=ledger.check(db, user, [], 0, 0))
     s = get_settings()
     rest = items[0].dish.restaurant
     lines = cart_lines(items)
@@ -133,6 +133,11 @@ def view(db: Session, user: User) -> CartView:
         warnings.append(f"HIGH_VALUE: total ₹{total} is above ₹{s.high_value_threshold}; the user must confirm it twice.")
     if total > user.default_budget:
         warnings.append(f"OVER_BUDGET: total ₹{total} is above the user's default budget of ₹{user.default_budget}.")
+    checks = ledger.check(db, user, items, total, eta)
+    for c in checks:
+        if c.status == "broken" and c.source != "profile":
+            code = "CONSTRAINT_MISMATCH" if c.strength == "hard" else "CHECK"
+            warnings.append(f"{code}: the user said “{c.quote or c.label}”, but {c.detail}.")
     return CartView(
         is_empty=False,
         restaurant_id=rest.id,
@@ -142,6 +147,7 @@ def view(db: Session, user: User) -> CartView:
         total=total,
         eta_minutes=eta,
         warnings=warnings,
+        constraints=checks,
     )
 
 
@@ -151,6 +157,7 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
         raise DomainError("INVALID_QUANTITY", f"Quantity must be between 1 and {s.max_item_quantity}.")
     dish = get_dish(db, dish_id)
     validate_dish_for_user(db, user, dish)
+    ledger.refuse_dish(db, user, dish)
     items = _items(db, user)
     if items and items[0].dish.restaurant_id != dish.restaurant_id:
         if not replace_cart:
@@ -198,7 +205,7 @@ def remove(db: Session, user: User, dish_id: str) -> CartView:
 def clear(db: Session, user: User) -> CartView:
     db.execute(delete(CartItem).where(CartItem.user_id == user.id))
     db.flush()
-    return CartView(is_empty=True)
+    return view(db, user)
 
 
 def items_for(db: Session, user: User) -> list[CartItem]:

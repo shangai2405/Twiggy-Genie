@@ -15,7 +15,7 @@ from app.config import get_settings
 from app.models import CartItem, Order, OrderConfirmation, OrderItem, Restaurant, User
 from app.schemas import AckRequirement, Address, CartLine, OrderList, OrderOut, PreviewResult, TimelineStep
 from app.services import cart as cart_svc
-from app.services import rules
+from app.services import ledger, rules
 from app.services.errors import DomainError, not_found
 from app.services.users import user_address
 
@@ -56,6 +56,7 @@ def preview(
     max_total: int | None = None,
     max_eta_minutes: int | None = None,
     avoid_allergens: list[str] | None = None,
+    override_constraints: bool = False,
 ) -> PreviewResult:
     s = get_settings()
     items = cart_svc.items_for(db, user)
@@ -83,9 +84,17 @@ def preview(
             f"This order would take about {eta} min, more than the user's {max_eta_minutes} min limit.",
             {"eta_minutes": eta, "max_eta_minutes": max_eta_minutes},
         )
+    # The checks above trust what the agent passed. This one reads the user's own words.
+    entry = ledger.active(db, user)
+    checks = ledger.check(db, user, items, total, eta, entry)
+    bad = ledger.broken(checks)
+    if bad and not (override_constraints and all(c.can_override for c in bad)):
+        raise ledger.mismatch_error(bad)
     rest = items[0].dish.restaurant
     addr = user_address(user)
     acks = required_acks(user, total)
+    if bad:
+        acks.insert(0, AckRequirement(code=rules.ACK_CONSTRAINT, message=ledger.override_message(bad)))
     now = utcnow()
     conf = OrderConfirmation(
         id="cnf_" + secrets.token_urlsafe(18),
@@ -98,7 +107,12 @@ def preview(
         address_snapshot=addr.model_dump(),
         required_acks=[a.code for a in acks],
         constraints={"max_total": max_total, "max_eta_minutes": max_eta_minutes, "avoid_allergens": extra,
-                     "prep_minutes": prep, "travel_minutes": travel},
+                     "prep_minutes": prep, "travel_minutes": travel,
+                     # what the user asked for and what was checked, kept with the order they approved
+                     "ledger_id": entry.id if entry else None,
+                     "checked": [c.model_dump(include={"kind", "value", "quote", "source", "status"}) for c in checks],
+                     "overridden": [[c.kind, c.value] for c in bad],
+                     "override_message": ledger.override_message(bad) if bad else ""},
         created_at=now,
         expires_at=now + timedelta(seconds=s.confirmation_ttl_seconds),
     )
@@ -121,6 +135,7 @@ def preview(
         eta_minutes=eta,
         deliver_to=addr,
         required_acknowledgements=acks,
+        constraints=checks,
         instructions=(
             "Show this exact preview (items, total, ETA, address) to the user and wait for an explicit 'yes' "
             "in their next message before calling place_order with this confirmation_id. "
@@ -147,6 +162,7 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
     missing = [code for code in conf.required_acks if code not in given]
     if missing:
         msgs = {a.code: a.message for a in required_acks(user, conf.total)}
+        msgs[rules.ACK_CONSTRAINT] = (conf.constraints or {}).get("override_message", "")
         raise DomainError(
             "NEEDS_USER_RECONFIRMATION",
             "Not placed. Ask the user to confirm again: " + " ".join(msgs.get(c, c) for c in missing)
@@ -159,6 +175,12 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
         raise DomainError("CART_CHANGED", "The cart changed after the preview. Call preview_order again and show the new preview.")
     for item in items:  # restaurant could have closed / profile changed since preview
         cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=(conf.constraints or {}).get("avoid_allergens"))
+    entry = ledger.active(db, user)
+    if entry and entry.id != (conf.constraints or {}).get("ledger_id"):  # the user added or changed a limit since the preview
+        waived = (conf.constraints or {}).get("overridden", [])   # a waiver covers that one limit, not a new one
+        bad = [c for c in ledger.broken(ledger.check(db, user, items, conf.total, conf.eta_minutes, entry)) if [c.kind, c.value] not in waived]
+        if bad:
+            raise ledger.mismatch_error(bad, "The user's limits changed after this preview. ")
 
     # Single-use, atomically: only one concurrent caller can flip used_at.
     res = db.execute(
@@ -189,6 +211,7 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
     db.add(order)
     for i in items:
         db.delete(i)
+    ledger.clear(db, user, "ordered")
     db.flush()
     return order_out(db, order, now)
 

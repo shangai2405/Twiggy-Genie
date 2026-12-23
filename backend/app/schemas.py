@@ -81,6 +81,19 @@ class CartLine(BaseModel):
     allergens: list[str]
 
 
+class ConstraintCheck(BaseModel):
+    """One limit in force, and whether the current cart respects it."""
+    kind: str = Field(description="max_total, max_item_price, max_eta, avoid_allergen, avoid_name, diet, min_spice, max_spice or quantity")
+    value: int | str
+    label: str = Field(description="Short form for display, e.g. 'max ₹300'")
+    quote: str = Field("", description="The user's exact words this came from; empty for profile rules")
+    source: Literal["user_words", "agent", "profile"]
+    strength: Literal["hard", "soft"] = Field(description="hard: preview_order refuses a cart that breaks it; soft: only a warning")
+    status: Literal["ok", "broken", "waiting"] = Field(description="Against the current cart; 'waiting' while the cart is empty")
+    detail: str = ""
+    can_override: bool = Field(False, description="Whether the user may knowingly go past it (budget, time); never for allergens or diet")
+
+
 class CartView(BaseModel):
     is_empty: bool
     restaurant_id: str | None = None
@@ -90,10 +103,19 @@ class CartView(BaseModel):
     total: int = Field(0, description="Rupees. Item subtotal; Twiggy charges no extra fees.")
     eta_minutes: int | None = None
     warnings: list[str] = Field(default_factory=list)
+    constraints: list[ConstraintCheck] = Field(
+        default_factory=list, description="Limits in force for this request: from the user's own words and their profile")
+
+
+class IntentResult(BaseModel):
+    understood: list[ConstraintCheck] = Field(description="Every limit now in force, checked against the current cart")
+    not_checkable: list[str] = Field(default_factory=list, description="Things the user asked for that the menu data can't verify. Tell them.")
+    disagreements: list[str] = Field(default_factory=list, description="Where your reading differs from the user's words")
+    note: str = ""
 
 
 class AckRequirement(BaseModel):
-    code: Literal["HIGH_VALUE", "OVER_BUDGET"]
+    code: Literal["HIGH_VALUE", "OVER_BUDGET", "CONSTRAINT_OVERRIDE"]
     message: str
 
 
@@ -118,6 +140,7 @@ class PreviewResult(BaseModel):
         default_factory=list,
         description="Extra confirmations the user must give before place_order; pass their codes in `acknowledgements`.",
     )
+    constraints: list[ConstraintCheck] = Field(default_factory=list, description="The limits this preview was checked against")
     instructions: str
 
 

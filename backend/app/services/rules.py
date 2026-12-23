@@ -140,6 +140,7 @@ def scrub_merchant_text(text: str) -> tuple[str, bool]:
 # --------------------------------------------------------------------------
 ACK_HIGH_VALUE = "HIGH_VALUE"        # total above high_value_threshold (₹2,000)
 ACK_OVER_BUDGET = "OVER_BUDGET"      # total above the user's default budget
+ACK_CONSTRAINT = "CONSTRAINT_OVERRIDE"  # the cart breaks a limit from the user's own words, and they want it anyway
 ACK_DESCRIPTIONS = {
     ACK_HIGH_VALUE: "The total is above ₹{threshold}. Ask the user to confirm this amount again.",
     ACK_OVER_BUDGET: "The total is above the user's default budget of ₹{budget}. Ask the user to confirm going over budget.",

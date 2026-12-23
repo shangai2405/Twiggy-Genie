@@ -18,7 +18,7 @@ from app.db import get_db, session_scope
 from app.models import ApiToken, Restaurant, User
 from app.schemas import CartView, MenuResult, OrderList, OrderOut, PreviewResult, ProfileOut, ProfileUpdate, SearchResult
 from app.services import cart as cart_svc
-from app.services import catalog, orders, users
+from app.services import catalog, ledger, orders, users
 from app.services.errors import DomainError
 
 router = APIRouter(prefix="/api")
@@ -164,6 +164,8 @@ class PreviewIn(BaseModel):
     max_total: int | None = Field(None, ge=1)
     max_eta_minutes: int | None = Field(None, ge=1)
     avoid_allergens: list[str] = []
+    user_request: str | None = Field(None, max_length=2000)
+    override_constraints: bool = False
 
 
 class PlaceIn(BaseModel):
@@ -177,7 +179,10 @@ class CancelIn(BaseModel):
 
 @router.post("/orders/preview", response_model=PreviewResult, tags=["orders"])
 def preview_order(body: PreviewIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return orders.preview(db, user, body.max_total, body.max_eta_minutes, body.avoid_allergens)
+    if body.user_request:
+        ledger.record(db, user, body.user_request)
+        db.commit()  # a refused preview must not roll the user's limits back
+    return orders.preview(db, user, body.max_total, body.max_eta_minutes, body.avoid_allergens, body.override_constraints)
 
 
 @router.post("/orders", response_model=OrderOut, tags=["orders"])
