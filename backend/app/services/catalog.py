@@ -273,10 +273,11 @@ def menu(db: Session, user: User, restaurant_id: str, include_unsafe: bool = Fal
     rest = get_restaurant(db, restaurant_id)
     summary = restaurant_summary(rest, user)
     dist = summary.distance_km
-    dishes = [dish_out(d, user, dist) for d in sorted(rest.dishes, key=lambda d: d.id)]
+    rows = sorted(rest.dishes, key=lambda d: d.id)
+    dishes = [dish_out(d, user, dist) for d in rows]
     # Allergies and diet from the user's words hide dishes the same way the profile does.
     words = [c for c in ledger.constraints_of(ledger.active(db, user)) if c.kind in ("avoid_allergen", "diet")]
-    for d, row in zip(dishes, sorted(rest.dishes, key=lambda d: d.id)):
+    for d, row in zip(dishes, rows, strict=True):
         if conflicts := ledger.dish_conflicts(words, row):
             d.safe_for_you = False
             d.blocked_reasons += [f"USER_SAID:{c}" for c in conflicts]
