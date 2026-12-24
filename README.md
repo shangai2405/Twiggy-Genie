@@ -90,7 +90,7 @@ curl -s -X POST http://localhost:8000/api/eval/token \
 # -> {"token": "twg_…", "user_id": 7, "profile": {...}}
 ```
 
-Each call creates a fresh user with that profile, up to 120 a minute from one address. Use the token as `Authorization: Bearer twg_…` on `/mcp` (it also works on `/api/*`).
+Each call creates a fresh user with that profile, up to 600 a minute from one address (`MAX_EVAL_TOKENS_PER_MINUTE`, 0 = no limit). Use the token as `Authorization: Bearer twg_…` on `/mcp` (it also works on `/api/*`).
 
 - `diet` accepts `veg | jain | eggetarian | nonveg`.
 - `allergens` accepts `peanut, tree_nut, dairy, gluten, soy, egg, shellfish`. Common synonyms such as "peanuts", "nuts" or "milk" are mapped to these. An unknown allergen is rejected with a 422, so a typo can never silently disable a guardrail.
@@ -372,7 +372,7 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 | `LLM_HEDGE_SECONDS` | 6 | No answer from a model after this long: start the next one alongside, first answer wins |
 | `LLM2_BASE_URL` / `LLM2_API_KEY` / `LLM2_MODELS` | empty | A second provider, tried when no model of the first one answers |
 | `MAX_LOGIN_FAILURES` | 10 | Wrong passwords per account and address in 5 minutes (0 = no limit, as for the next four) |
-| `MAX_SIGNUPS_PER_MINUTE` / `MAX_EVAL_TOKENS_PER_MINUTE` | 20 / 120 | Per address |
+| `MAX_SIGNUPS_PER_MINUTE` / `MAX_EVAL_TOKENS_PER_MINUTE` | 20 / 600 | Per address |
 | `MAX_CHAT_MESSAGES_PER_MINUTE` / `MAX_VOICE_MESSAGES_PER_MINUTE` | 20 / 10 | Per user, because every one of them costs LLM quota |
 | `VOICE_MAX_SECONDS` | 45 | Longest voice message |
 | `INTENT_TTL_SECONDS` | 1800 | How long the limits in a request stay in force if no order follows |

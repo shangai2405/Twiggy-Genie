@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     # --- rate limits (0 = off), see limits.py -----------------------------
     max_login_failures: int = 10              # per account and address, in 5 minutes
     max_signups_per_minute: int = 20          # per address
-    max_eval_tokens_per_minute: int = 120     # per address; graders make one user per test case
+    max_eval_tokens_per_minute: int = 600     # per address; graders make one user per test case, perhaps many at once
     max_chat_messages_per_minute: int = 20    # per user; each one costs LLM quota
     max_voice_messages_per_minute: int = 10   # per user
 
