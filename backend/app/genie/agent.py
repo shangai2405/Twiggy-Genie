@@ -241,6 +241,19 @@ def _checked(p: dict) -> str:
     return "; ".join([*([whole] if whole else []), *(f"{q['name']}: {', '.join(q['limits'])}" for q in p.get("people", []) if q["limits"])])
 
 
+_PRICE_RE = re.compile(r"(?:₹|\b(?:rs|inr)\b\.?) ?(\d[\d,]*)|\b(\d[\d,]*) ?(?:rupees|rs)\b", re.I)
+_MINUTES_RE = re.compile(r"\b(\d+) ?-?(?:min|mins|minutes?)\b", re.I)
+
+
+def _wrong_numbers(said: str, p: dict, users_text: str, budget: int) -> bool:
+    """A price or a time in the LLM's sentence that is neither in this order nor in what the user said: "it costs only ₹3!"."""
+    def prices(text: str) -> set[int]:
+        return {int((a or b).replace(",", "")) for a, b in _PRICE_RE.findall(text)}
+    limits = {c["kind"]: c["value"] for c in p.get("constraints", [])}
+    real = {p["total"], p.get("extra_fee"), budget, limits.get("max_total"), limits.get("max_item_price"), *(i[k] for i in p["items"] for k in ("unit_price", "line_total"))}
+    return bool(prices(said) - real - prices(users_text)) or bool({int(m) for m in _MINUTES_RE.findall(said)} - {p["eta_minutes"], limits.get("max_eta")})
+
+
 def _preview_text(p: dict, lang: str = "en") -> str:
     def line(i: dict) -> str:
         who = f" ({for_whom(lang, i['for_people'])})" if i.get("for_people") else ""
@@ -783,7 +796,8 @@ class Genie:
                             yield {"type": "tool_result", "id": call_id, "name": name, "ok": ok,
                                    "summary": _summarize(name, ok, data), "data": data if ok else None}
                     if ok and name == "preview_order":
-                        final_text, ui = show_preview(data, msg.get("content") or "")
+                        said = msg.get("content") or ""
+                        final_text, ui = show_preview(data, "" if _wrong_numbers(said, data, text, budget) else said)
                         yield {"type": "preview", "preview": data}
                         stop = True
                     if ok and name in ("track_order", "cancel_order"):

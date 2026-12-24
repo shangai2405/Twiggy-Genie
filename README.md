@@ -159,7 +159,7 @@ Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors 
 | The cart must match what the user said, not just what the agent passed on | `services/ledger.py`, checked on search, add, preview and place |
 | Injected restaurant text is ignored | Descriptions are scrubbed at seed time (all 8 in the dataset are flagged). Tools can't change the address; orders need a preview id. Genie's LLM is never given `place_order`, and its search results leave descriptions out. |
 | Genie orders only after "yes" | The LLM's tool list excludes `place_order`; code places the order only when the user's whole message is a yes to the pending preview. "Yes, option 2" and "haan lekin do kar do" (yes, but make it two) aren't. |
-| Genie's LLM can't speak for the user or invent an order | `agent._args_of` removes the arguments that stand for the user's words, whatever the LLM sends. A reply that claims an order nobody placed is sent back, then replaced (`policy.claims_order`). |
+| Genie's LLM can't speak for the user or invent an order | `agent._args_of` removes the arguments that stand for the user's words, whatever the LLM sends. A reply that claims an order nobody placed is sent back, then replaced (`policy.claims_order`), and a sentence with a price or time that isn't the order's isn't shown above the preview. |
 
 ## Group orders and two restaurants
 
@@ -313,7 +313,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 382 tests, SQLite
+cd backend && pytest -q                                   # 388 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 

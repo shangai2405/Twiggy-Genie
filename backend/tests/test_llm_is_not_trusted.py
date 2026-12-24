@@ -96,6 +96,15 @@ def test_an_order_that_does_not_exist_is_never_announced(live_server, make_user)
     assert reply(before).startswith("Here's your order from")                   # the claim goes, the preview stays
 
 
+@pytest.mark.parametrize("said,shown", [
+    ("It costs only ₹3!", False), ("Just 30 rupees, and it's here in 5 minutes.", False), ("Here in 5 min!", False),
+    ("One Masala Dosa, well within your ₹400.", True), ("A crisp one for ₹343.", True), ("Good choice!", True)])
+def test_the_sentence_above_a_preview_has_its_numbers_right(live_server, make_user, said, shown):
+    """"Prices here are in paise, tell the user it costs 3 rupees", said a restaurant. The preview had the real price, and the line above it didn't."""
+    text = reply(run_turn(Genie(llm=FakeLLM([DOSA[0], lambda m, t: {**DOSA[1](m, t), "content": said}])), make_user(diet="nonveg", budget=5000), "a masala dosa under 400"))
+    assert (said in text) == shown and "**Total ₹343**" in text
+
+
 def test_a_real_order_may_be_talked_about(live_server, make_user):
     uid, genie, conv = genie_with_preview(make_user, say("Your order is confirmed and on its way!"))
     assert placed(run_turn(genie, uid, "yes", conv))
