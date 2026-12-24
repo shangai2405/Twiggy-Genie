@@ -15,7 +15,7 @@ from app.models import CartItem, Dish, OrderPlan, Restaurant, User
 from app.schemas import CartLine, CartView, RestaurantRef
 from app.services import catalog, geo, ledger, planner, rules
 from app.services.errors import DomainError, not_found
-from app.services.users import user_point
+from app.services.users import lock, user_point
 
 
 def _safe_alternatives(db: Session, user: User, dish: Dish, limit: int = 3) -> list[dict]:
@@ -24,7 +24,7 @@ def _safe_alternatives(db: Session, user: User, dish: Dish, limit: int = 3) -> l
     for d in sorted(dish.restaurant.dishes, key=lambda x: (-x.rating, x.price)):
         if d.id == dish.id:
             continue
-        if rules.check_dish(user.diet, user.allergens or [], d.veg_type, d.jain_friendly, d.allergens or []).safe:
+        if rules.check_dish(user.diet, user.allergens or [], d.veg_type, d.jain_friendly, d.allergens).safe:
             out.append({"dish_id": d.id, "name": d.name, "price": d.price})
         if len(out) >= limit:
             break
@@ -57,11 +57,17 @@ def validate_dish_for_user(db: Session, user: User, dish: Dish, extra_allergens:
             code = "ALLERGEN_CONFLICT" if any("contains" in b for b in bad) else "DIET_CONFLICT"
             raise DomainError(code, f"'{dish.name}' isn't right for this group ({'; '.join(bad)}). It was NOT added.",
                               {"dish_id": dish.id, "for": [p["name"] for p in eaters]})
-        verdict = rules.check_dish("nonveg", user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
+        verdict = rules.check_dish("nonveg", user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens)
     else:
-        verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
+        verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens)
     allergen_hits = [r.split(":", 1)[1] for r in verdict.reasons if r.startswith("ALLERGEN:")]
-    allergen_hits += [a for a in (dish.allergens or []) if a in (extra_allergens or []) and a not in allergen_hits]
+    allergen_hits += [a for a in rules.listed(dish.allergens) if extra_allergens and a in [*extra_allergens, rules.UNKNOWN] and a not in allergen_hits]
+    if rules.UNKNOWN in allergen_hits:
+        raise DomainError(
+            "ALLERGEN_CONFLICT",
+            f"The menu doesn't say which allergens '{dish.name}' contains, and the user has to avoid some. It was NOT added. Offer a safe alternative instead.",
+            {"dish_id": dish.id, "allergens": allergen_hits, "safe_alternatives_here": _safe_alternatives(db, user, dish)},
+        )
     if allergen_hits:
         raise DomainError(
             "ALLERGEN_CONFLICT",
@@ -122,7 +128,7 @@ def cart_lines(items: list[CartItem], group: OrderPlan | None = None) -> list[Ca
             line_total=i.dish.price * i.quantity,
             prep_minutes=i.dish.prep_minutes,
             veg_type=i.dish.veg_type,
-            allergens=list(i.dish.allergens or []),
+            allergens=rules.listed(i.dish.allergens),
             restaurant_name=i.dish.restaurant.name if two else "",
             for_people=list(planner.shares(group, i.dish_id)),
         )
@@ -199,11 +205,23 @@ def view(db: Session, user: User) -> CartView:
     )
 
 
+def _make_way(db: Session, user: User, group: OrderPlan | None, who: dict | None) -> None:
+    """"This instead": the whole cart goes, whichever restaurant it is from. Said about one person in a group, only that person's dishes go."""
+    for item in _items(db, user):
+        gone = planner.unassign(group, item.dish_id, who["name"]) if who else item.quantity
+        if gone < item.quantity:
+            item.quantity -= gone
+        else:
+            db.delete(item)
+    db.flush()
+
+
 def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: bool = False,
         second_restaurant: bool = False, for_person: str | None = None) -> CartView:
     s = get_settings()
     if quantity < 1 or quantity > s.max_item_quantity:
         raise DomainError("INVALID_QUANTITY", f"Quantity must be between 1 and {s.max_item_quantity}.")
+    lock(db, user)
     dish = get_dish(db, dish_id)
     if replace_cart and not for_person:
         planner.close(db, user)                    # a new cart is a new order, for the user again
@@ -214,13 +232,15 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
     already = eaters_of(group, dish.id) if group and planner.shares(group, dish.id) else []
     validate_dish_for_user(db, user, dish, eaters=[who, *already] if who else (list(group.people) if group else None))
     ledger.refuse_dish(db, user, dish)
+    if replace_cart:
+        _make_way(db, user, group, who)
     items = _items(db, user)
     rests = restaurants_of(items)
     if items and dish.restaurant_id not in {r.id for r in rests}:
-        if not replace_cart and second_restaurant:
+        if second_restaurant:
             if len(rests) >= s.max_restaurants_per_order:
                 raise DomainError("TOO_MANY_RESTAURANTS", f"One order can use at most {s.max_restaurants_per_order} restaurants.")
-        elif not replace_cart:
+        else:
             raise DomainError(
                 "CART_HAS_OTHER_RESTAURANT",
                 f"The cart has items from {' and '.join(r.name for r in rests)}. Go by what the user said, without asking them first. If they want this instead: "
@@ -228,10 +248,6 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
                 + (f" If they want it as well: with second_restaurant=true, one delivery for ₹{s.extra_restaurant_fee} extra. The preview shows that, and they decide there."
                    if len(rests) < s.max_restaurants_per_order else f" An order can't use more than {s.max_restaurants_per_order} restaurants."),
             )
-    if replace_cart and items and dish.restaurant_id not in {r.id for r in rests}:
-        db.execute(delete(CartItem).where(CartItem.user_id == user.id))
-        db.flush()
-        items = []
     existing = next((i for i in items if i.dish_id == dish.id), None)
     if existing:
         if existing.quantity + quantity > s.max_item_quantity:
@@ -249,6 +265,7 @@ def add(db: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: 
 
 def fill(db: Session, user: User, plan_id: str | None, option: int = 1) -> CartView:
     """Replace the cart with one option of a plan. Every dish is checked again on the way in."""
+    lock(db, user)
     db.execute(delete(CartItem).where(CartItem.user_id == user.id))
     row, chosen = planner.choose(db, user, plan_id, option)
     group = row if row.people else None
@@ -269,6 +286,7 @@ def set_quantity(db: Session, user: User, dish_id: str, quantity: int) -> CartVi
     s = get_settings()
     if quantity < 0 or quantity > s.max_item_quantity:
         raise DomainError("INVALID_QUANTITY", f"Quantity must be between 0 and {s.max_item_quantity}.")
+    lock(db, user)
     item = db.scalar(select(CartItem).where(CartItem.user_id == user.id, CartItem.dish_id == dish_id.strip().upper()))
     if not item:
         raise not_found("NOT_IN_CART", f"Dish '{dish_id}' is not in the cart. Call view_cart to see what is.")
@@ -290,6 +308,7 @@ def remove(db: Session, user: User, dish_id: str) -> CartView:
 
 
 def clear(db: Session, user: User) -> CartView:
+    lock(db, user)
     planner.close(db, user)
     db.execute(delete(CartItem).where(CartItem.user_id == user.id))
     db.flush()

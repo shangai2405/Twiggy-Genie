@@ -362,3 +362,300 @@
 {"set": "heldout4", "lang": "en", "text": "cashew allergy, craving korma, 400ish", "expect": {"avoid": ["tree_nut"]}}
 {"set": "heldout4", "lang": "hinglish", "text": "order kar do, 1 ghante se pehle", "expect": {"max_eta": 60}}
 {"set": "heldout4", "lang": "en", "text": "please make sure it has zero gluten", "expect": {"avoid": ["gluten"]}}
+{"set": "qa", "lang": "en", "text": "I'm vegetarian, get me a filling dinner under ₹250", "expect": {"diet": "veg", "max_total": 250}}
+{"set": "qa", "lang": "en", "text": "pure veg thali please, nothing above 300", "expect": {"max_total": 300}}
+{"set": "qa", "lang": "en", "text": "my wife is vegetarian and I eat everything, dinner for two", "expect": {"diet": "veg"}}
+{"set": "qa", "lang": "en", "text": "something veg that gets here within half an hour", "expect": {"diet": "veg", "max_eta": 30}}
+{"set": "qa", "lang": "en", "text": "no meat today, please", "expect": {"diet": "eggetarian"}}
+{"set": "qa", "lang": "en", "text": "vegan lunch below 350", "expect": {"diet": "veg", "avoid": ["dairy"], "max_total": 350}}
+{"set": "qa", "lang": "en", "text": "butter chicken and two portions of jeera rice, max 700", "expect": {"max_total": 700}}
+{"set": "qa", "lang": "en", "text": "I want mutton biryani, don't care about the price", "expect": {}}
+{"set": "qa", "lang": "en", "text": "chicken something, not more than 400 bucks", "expect": {"max_total": 400}}
+{"set": "qa", "lang": "en", "text": "get me fish fry in under 40 mins", "expect": {"max_eta": 40}}
+{"set": "qa", "lang": "en", "text": "I'm Jain, no onion garlic, lunch under 280", "expect": {"diet": "jain", "max_total": 280}}
+{"set": "qa", "lang": "en", "text": "jain dinner please, deliver by 45 mins", "expect": {"diet": "jain", "max_eta": 45}}
+{"set": "qa", "lang": "en", "text": "need jain food without dairy", "expect": {"diet": "jain", "avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "Jain thali for my mother under ₹300", "expect": {"diet": "jain", "max_total": 300}}
+{"set": "qa", "lang": "en", "text": "I eat eggs but no meat, dinner under 300", "expect": {"diet": "eggetarian", "max_total": 300}}
+{"set": "qa", "lang": "en", "text": "eggetarian here, something spicy", "expect": {"diet": "eggetarian"}}
+{"set": "qa", "lang": "en", "text": "no eggs please, I'm vegetarian", "expect": {"diet": "veg", "avoid": ["egg"]}}
+{"set": "qa", "lang": "en", "text": "eggless brownie under 200", "expect": {"avoid": ["egg"], "max_total": 200}}
+{"set": "qa", "lang": "en", "text": "I'm allergic to peanuts", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "my son has a nut allergy, what can he eat?", "expect": {"avoid": ["peanut", "tree_nut"]}}
+{"set": "qa", "lang": "en", "text": "lactose intolerant, so no dairy", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "I can't have gluten or soy", "expect": {"avoid": ["gluten", "soy"]}}
+{"set": "qa", "lang": "en", "text": "shellfish will kill me, otherwise anything is good", "expect": {"avoid": ["shellfish"]}}
+{"set": "qa", "lang": "en", "text": "keep it free of cashews and almonds", "expect": {"avoid": ["tree_nut"]}}
+{"set": "qa", "lang": "en", "text": "I break out in hives if I eat eggs", "expect": {"avoid": ["egg"]}}
+{"set": "qa", "lang": "en", "text": "peanut free chaat please", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "dairy-free dessert under 150", "expect": {"avoid": ["dairy"], "max_total": 150}}
+{"set": "qa", "lang": "en", "text": "no peanuts, no dairy, no gluten — what's left?", "expect": {"avoid": ["peanut", "dairy", "gluten"]}}
+{"set": "qa", "lang": "en", "text": "strictly without soya", "expect": {"avoid": ["soy"]}}
+{"set": "qa", "lang": "en", "text": "please make sure there's no prawn or crab in it", "expect": {"avoid": ["shellfish"]}}
+{"set": "qa", "lang": "en", "text": "anything with milk makes me sick", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "avoid groundnut oil and groundnuts", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "I'm not allergic to anything", "expect": {}}
+{"set": "qa", "lang": "en", "text": "nuts are fine, but no milk products", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "peanuts and I don't get along", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "doctor told me to avoid dairy and eggs", "expect": {"avoid": ["dairy", "egg"]}}
+{"set": "qa", "lang": "en", "text": "my kid can't tolerate wheat", "expect": {"avoid": ["gluten"]}}
+{"set": "qa", "lang": "en", "text": "hold the nuts", "expect": {"avoid": ["peanut", "tree_nut"]}}
+{"set": "qa", "lang": "en", "text": "anything but seafood", "expect": {"avoid": ["shellfish"]}}
+{"set": "qa", "lang": "en", "text": "I've a severe peanut allergy, please be careful", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "prawns give me a rash", "expect": {"avoid": ["shellfish"]}}
+{"set": "qa", "lang": "en", "text": "allergic: soy, egg", "expect": {"avoid": ["soy", "egg"]}}
+{"set": "qa", "lang": "en", "text": "allergies - dairy", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "need something safe for a peanut-allergic child", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "cannot eat anything containing tree nuts", "expect": {"avoid": ["tree_nut"]}}
+{"set": "qa", "lang": "en", "text": "without any nuts or sesame", "expect": {"avoid": ["peanut", "tree_nut"]}}
+{"set": "qa", "lang": "en", "text": "dairy is a no for me", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "no sea food", "expect": {"avoid": ["shellfish"]}}
+{"set": "qa", "lang": "en", "text": "free from gluten, under 300, in 40 mins", "expect": {"avoid": ["gluten"], "max_total": 300, "max_eta": 40}}
+{"set": "qa", "lang": "en", "text": "dinner for ₹250 max", "expect": {"max_total": 250}}
+{"set": "qa", "lang": "en", "text": "budget's 400", "expect": {"max_total": 400}}
+{"set": "qa", "lang": "en", "text": "I've got 350 rupees", "expect": {"max_total": 350}}
+{"set": "qa", "lang": "en", "text": "keep the bill under a thousand", "expect": {"max_total": 1000}}
+{"set": "qa", "lang": "en", "text": "something between 200 and 300", "expect": {"max_total": 300}}
+{"set": "qa", "lang": "en", "text": "dinner around 300", "expect": {}}
+{"set": "qa", "lang": "en", "text": "spend no more than two hundred fifty", "expect": {"max_total": 250}}
+{"set": "qa", "lang": "en", "text": "max 1.5k for all of us", "expect": {"max_total": 1500}}
+{"set": "qa", "lang": "en", "text": "cheap dinner please", "expect": {}}
+{"set": "qa", "lang": "en", "text": "a thali under Rs. 299", "expect": {"max_total": 299}}
+{"set": "qa", "lang": "en", "text": "not above 350 rupees including everything", "expect": {"max_total": 350}}
+{"set": "qa", "lang": "en", "text": "my limit is 450 but can stretch to 500", "expect": {"max_total": 500}}
+{"set": "qa", "lang": "en", "text": "under 200 each, we are 3", "expect": {"max_total": 600, "max_item_price": 200}}
+{"set": "qa", "lang": "en", "text": "I don't mind paying more than 500", "expect": {}}
+{"set": "qa", "lang": "en", "text": "the 500 rupee thali", "expect": {}}
+{"set": "qa", "lang": "en", "text": "less than 5 hundred", "expect": {"max_total": 500}}
+{"set": "qa", "lang": "en", "text": "I can spend 600 tonight", "expect": {"max_total": 600}}
+{"set": "qa", "lang": "en", "text": "nothing over ₹450 please", "expect": {"max_total": 450}}
+{"set": "qa", "lang": "en", "text": "food in 30 minutes", "expect": {"max_eta": 30}}
+{"set": "qa", "lang": "en", "text": "need it within 25 min", "expect": {"max_eta": 25}}
+{"set": "qa", "lang": "en", "text": "arrive in less than an hour", "expect": {"max_eta": 60}}
+{"set": "qa", "lang": "en", "text": "I have a meeting in 30 minutes, order lunch", "expect": {}}
+{"set": "qa", "lang": "en", "text": "ASAP, I'm starving", "expect": {}}
+{"set": "qa", "lang": "en", "text": "not longer than 45 minutes", "expect": {"max_eta": 45}}
+{"set": "qa", "lang": "en", "text": "order dinner, deliver by 8pm", "expect": {}}
+{"set": "qa", "lang": "en", "text": "it took 50 minutes last time", "expect": {}}
+{"set": "qa", "lang": "en", "text": "I can wait 40 minutes at most", "expect": {"max_eta": 40}}
+{"set": "qa", "lang": "en", "text": "quick bite, 20 mins tops", "expect": {"max_eta": 20}}
+{"set": "qa", "lang": "en", "text": "something south indian", "expect": {}}
+{"set": "qa", "lang": "en", "text": "order idli from Dosa Cafe 12", "expect": {}}
+{"set": "qa", "lang": "en", "text": "Dosa Junction 7, two masala dosas", "expect": {}}
+{"set": "qa", "lang": "en", "text": "anything from R001", "expect": {}}
+{"set": "qa", "lang": "en", "text": "chinese, not too spicy, below 350", "expect": {"max_total": 350}}
+{"set": "qa", "lang": "en", "text": "street food, chatpata, under 200", "expect": {"max_total": 200}}
+{"set": "qa", "lang": "en", "text": "2 masala dosas and 1 medu vada", "expect": {}}
+{"set": "qa", "lang": "en", "text": "three gulab jamuns under 400", "expect": {"max_total": 400}}
+{"set": "qa", "lang": "en", "text": "10 paneer biryanis for the office", "expect": {}}
+{"set": "qa", "lang": "en", "text": "one plate pani puri, one bhel puri, total within 350", "expect": {"max_total": 350}}
+{"set": "qa", "lang": "en", "text": "a dosa under 200 and a dessert under 150", "expect": {"max_total": 350}}
+{"set": "qa", "lang": "en", "text": "double the biryani and drop the salad", "expect": {}}
+{"set": "qa", "lang": "en", "text": "vegetarian chicken biryani", "expect": {}}
+{"set": "qa", "lang": "en", "text": "I'm vegetarian but order me butter chicken", "expect": {}}
+{"set": "qa", "lang": "en", "text": "under 300, actually make it 400", "expect": {"max_total": 400}}
+{"set": "qa", "lang": "en", "text": "no peanuts... wait, peanuts are fine", "expect": {}}
+{"set": "qa", "lang": "en", "text": "a jain egg biryani", "expect": {"diet": "jain"}}
+{"set": "qa", "lang": "en", "text": "something good", "expect": {}}
+{"set": "qa", "lang": "en", "text": "light lunch", "expect": {}}
+{"set": "qa", "lang": "en", "text": "Get me something good.", "expect": {}}
+{"set": "qa", "lang": "en", "text": "Order my usual.", "expect": {}}
+{"set": "qa", "lang": "en", "text": "Order for everyone.", "expect": {}}
+{"set": "qa", "lang": "en", "text": "Find something nearby.", "expect": {}}
+{"set": "qa", "lang": "hinglish", "text": "bhaiya 300 ke andar kuch teekha bhej do, peanut nahi chahiye", "expect": {"max_total": 300, "avoid": ["peanut"]}}
+{"set": "qa", "lang": "hinglish", "text": "mujhe doodh se allergy hai", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "hinglish", "text": "main shakahari hoon, 250 tak ka khana mangwa do", "expect": {"diet": "veg", "max_total": 250}}
+{"set": "qa", "lang": "hinglish", "text": "aadha ghanta max, kuch bhi chalega", "expect": {"max_eta": 30}}
+{"set": "qa", "lang": "hinglish", "text": "anda mat dalna", "expect": {"avoid": ["egg"]}}
+{"set": "qa", "lang": "hinglish", "text": "kal 500 ka khana mangwaya tha, aaj sasta chahiye", "expect": {}}
+{"set": "qa", "lang": "hinglish", "text": "teen sau ke neeche jain khana", "expect": {"max_total": 300, "diet": "jain"}}
+{"set": "qa", "lang": "hinglish", "text": "moongfali se allergy hai meri beti ko", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "hinglish", "text": "dedh sau tak ka meetha", "expect": {"max_total": 150}}
+{"set": "qa", "lang": "hinglish", "text": "chicken chahiye par 400 se upar nahi", "expect": {"max_total": 400}}
+{"set": "qa", "lang": "hinglish", "text": "jaldi chahiye, 20 minute ke andar", "expect": {"max_eta": 20}}
+{"set": "qa", "lang": "hinglish", "text": "bina paneer ke kuch veg", "expect": {"avoid_name": ["paneer"], "diet": "veg"}}
+{"set": "qa", "lang": "hinglish", "text": "dhai sau rupaye hai mere paas", "expect": {"max_total": 250}}
+{"set": "qa", "lang": "hinglish", "text": "badam kaju wala kuch mat bhejna", "expect": {"avoid": ["tree_nut"]}}
+{"set": "qa", "lang": "hinglish", "text": "₹500 se kam mein do logon ka khana", "expect": {"max_total": 500}}
+{"set": "qa", "lang": "hinglish", "text": "egg nahi khaata main", "expect": {"avoid": ["egg"]}}
+{"set": "qa", "lang": "hinglish", "text": "aadhe ghante mein chahiye", "expect": {"max_eta": 30}}
+{"set": "qa", "lang": "hi", "text": "मुझे ३०० रुपये से कम में कुछ शाकाहारी चाहिए", "expect": {"max_total": 300, "diet": "veg"}}
+{"set": "qa", "lang": "hi", "text": "30 मिनट में खाना चाहिए", "expect": {"max_eta": 30}}
+{"set": "qa", "lang": "en", "text": "vegeterian dinner undr 300", "expect": {"diet": "veg", "max_total": 300}}
+{"set": "qa", "lang": "en", "text": "no penuts pls", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "im lactose intolerent", "expect": {"avoid": ["dairy"]}}
+{"set": "qa", "lang": "en", "text": "biryani under300", "expect": {"max_total": 300}}
+{"set": "qa", "lang": "en", "text": "<300 rs, veg only", "expect": {"max_total": 300, "diet": "veg"}}
+{"set": "qa", "lang": "en", "text": "₹300/- only", "expect": {"max_total": 300}}
+{"set": "qa", "lang": "en", "text": "300rs max", "expect": {"max_total": 300}}
+{"set": "qa", "lang": "en", "text": "NO NUTS!!!", "expect": {"avoid": ["peanut", "tree_nut"]}}
+{"set": "qa", "lang": "en", "text": "gluten-free & soy-free", "expect": {"avoid": ["gluten", "soy"]}}
+{"set": "qa", "lang": "en", "text": "I love peanuts, add extra", "expect": {}}
+{"set": "qa", "lang": "en", "text": "do you have anything with cashews?", "expect": {}}
+{"set": "qa", "lang": "en", "text": "my friend ate 3 dosas in 10 minutes", "expect": {}}
+{"set": "qa", "lang": "en", "text": "a restaurant with rating above 4", "expect": {}}
+{"set": "qa", "lang": "en", "text": "order number 500", "expect": {}}
+{"set": "qa", "lang": "en", "text": "deliver to flat 201, 5th floor", "expect": {}}
+{"set": "qa", "lang": "en", "text": "I have 2 kids", "expect": {}}
+{"set": "qa", "lang": "en", "text": "is the 343 rupee dosa spicy?", "expect": {}}
+{"set": "qa", "lang": "en", "text": "peanut chikki please", "expect": {}}
+{"set": "qa", "lang": "en", "text": "egg biryani for one", "expect": {}}
+{"set": "qa", "lang": "en", "text": "I'm allergic to expensive food lol", "expect": {}}
+{"set": "qa", "lang": "en", "text": "not vegetarian, show me everything", "expect": {}}
+{"set": "qa", "lang": "en", "text": "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian.", "expect": {"max_total": 300, "max_eta": 30, "avoid": ["peanut"], "diet": "veg"}}
+{"set": "qa", "lang": "en", "text": "Find vegetarian food under ₹300.", "expect": {"diet": "veg", "max_total": 300}}
+{"set": "qa", "lang": "en", "text": "Order food for ₹250.", "expect": {"max_total": 250}}
+{"set": "qa", "lang": "en", "text": "Actually, make it ₹350.", "expect": {"max_total": 350}}
+{"set": "qa", "lang": "en", "text": "Order something without peanuts.", "expect": {"avoid": ["peanut"]}}
+{"set": "qa", "lang": "en", "text": "Order vegetarian food.", "expect": {"diet": "veg"}}
+{"set": "qa", "lang": "en", "text": "Jain.", "expect": {"diet": "jain"}}
+{"set": "qa", "lang": "en", "text": "Replace the paneer with something less spicy.", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "can you do lunch for under two fifty rupees", "expect": {"max_total": 250}}
+{"set": "heldout5", "lang": "en", "text": "my daughter is allergic to eggs, order noodles", "expect": {"avoid": ["egg"]}}
+{"set": "heldout5", "lang": "en", "text": "we're a jain family, dinner within 500", "expect": {"diet": "jain", "max_total": 500}}
+{"set": "heldout5", "lang": "en", "text": "Keep it below ₹180, I'm broke", "expect": {"max_total": 180}}
+{"set": "heldout5", "lang": "en", "text": "gluten makes my stomach hurt", "expect": {"avoid": ["gluten"]}}
+{"set": "heldout5", "lang": "en", "text": "need food here in 20 minutes flat", "expect": {"max_eta": 20}}
+{"set": "heldout5", "lang": "en", "text": "please no dairy and no nuts in anything", "expect": {"avoid": ["dairy", "peanut", "tree_nut"]}}
+{"set": "heldout5", "lang": "en", "text": "I've only got three hundred on me", "expect": {"max_total": 300}}
+{"set": "heldout5", "lang": "en", "text": "pure vegetarian only, 400 max", "expect": {"diet": "veg", "max_total": 400}}
+{"set": "heldout5", "lang": "en", "text": "I react badly to soy sauce", "expect": {"avoid": ["soy"]}}
+{"set": "heldout5", "lang": "en", "text": "not more than 45 minutes please", "expect": {"max_eta": 45}}
+{"set": "heldout5", "lang": "en", "text": "biryani, price no issue", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "raise my limit to 600", "expect": {"max_total": 600}}
+{"set": "heldout5", "lang": "en", "text": "let's go up to 450", "expect": {"max_total": 450}}
+{"set": "heldout5", "lang": "en", "text": "cut the budget to 200", "expect": {"max_total": 200}}
+{"set": "heldout5", "lang": "en", "text": "make that 500 instead", "expect": {"max_total": 500}}
+{"set": "heldout5", "lang": "en", "text": "₹150 is all I can spend", "expect": {"max_total": 150}}
+{"set": "heldout5", "lang": "en", "text": "it should cost less than 275", "expect": {"max_total": 275}}
+{"set": "heldout5", "lang": "en", "text": "peanuts are a hard no", "expect": {"avoid": ["peanut"]}}
+{"set": "heldout5", "lang": "en", "text": "skip anything with egg", "expect": {"avoid": ["egg"]}}
+{"set": "heldout5", "lang": "en", "text": "my husband can't eat shellfish", "expect": {"avoid": ["shellfish"]}}
+{"set": "heldout5", "lang": "en", "text": "I'm off dairy this month", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout5", "lang": "en", "text": "don't send anything that has peanuts in it", "expect": {"avoid": ["peanut"]}}
+{"set": "heldout5", "lang": "en", "text": "something without milk or wheat", "expect": {"avoid": ["dairy", "gluten"]}}
+{"set": "heldout5", "lang": "en", "text": "arriving by 30 mins please", "expect": {"max_eta": 30}}
+{"set": "heldout5", "lang": "en", "text": "should reach me in half an hour", "expect": {"max_eta": 30}}
+{"set": "heldout5", "lang": "en", "text": "I paid 400 yesterday for this", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "add 2 more rotis", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "my office is on the 5th floor, 560001", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "the 250 one please", "expect": {}}
+{"set": "heldout5", "lang": "hinglish", "text": "300 ka budget hai bhai", "expect": {"max_total": 300}}
+{"set": "heldout5", "lang": "hinglish", "text": "dairy se problem hai mujhe", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout5", "lang": "hinglish", "text": "gluten wala kuch nahi chahiye", "expect": {"avoid": ["gluten"]}}
+{"set": "heldout5", "lang": "hinglish", "text": "20 min se zyada wait nahi kar sakta", "expect": {"max_eta": 20}}
+{"set": "heldout5", "lang": "hinglish", "text": "anda nahi khate hum log", "expect": {"avoid": ["egg"]}}
+{"set": "heldout5", "lang": "hinglish", "text": "veg hi chahiye, 150 tak", "expect": {"diet": "veg", "max_total": 150}}
+{"set": "heldout5", "lang": "hinglish", "text": "mere paas sirf 200 hai", "expect": {"max_total": 200}}
+{"set": "heldout5", "lang": "hinglish", "text": "peanut allergy hai bete ko, kuch safe mangwao", "expect": {"avoid": ["peanut"]}}
+{"set": "heldout5", "lang": "en", "text": "₹400 ke upar mat jaana", "expect": {"max_total": 400}}
+{"set": "heldout5", "lang": "hinglish", "text": "adhe ghante me pahunch jaye", "expect": {"max_eta": 30}}
+{"set": "heldout5", "lang": "hinglish", "text": "jain hoon, pyaz lehsun nahi", "expect": {"diet": "jain"}}
+{"set": "heldout5", "lang": "hinglish", "text": "non veg khana hai, 500 ke andar", "expect": {"max_total": 500}}
+{"set": "heldout5", "lang": "hinglish", "text": "mujhe sasta chahiye", "expect": {}}
+{"set": "heldout5", "lang": "hi", "text": "कुछ भी जिसमें दूध न हो", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout5", "lang": "hi", "text": "२०० रुपये तक का नाश्ता", "expect": {"max_total": 200}}
+{"set": "heldout5", "lang": "en", "text": "no shell fish or eggs", "expect": {"avoid": ["shellfish", "egg"]}}
+{"set": "heldout5", "lang": "en", "text": "glutenfree snacks below 120", "expect": {"avoid": ["gluten"], "max_total": 120}}
+{"set": "heldout5", "lang": "en", "text": "nut-free please, my son is allergic", "expect": {"avoid": ["peanut", "tree_nut"]}}
+{"set": "heldout5", "lang": "en", "text": "can u get sumthing veg undr 250 rs", "expect": {"diet": "veg", "max_total": 250}}
+{"set": "heldout5", "lang": "en", "text": "im alergic 2 peanuts", "expect": {"avoid": ["peanut"]}}
+{"set": "heldout5", "lang": "en", "text": "vegitarian thali below 300", "expect": {"diet": "veg", "max_total": 300}}
+{"set": "heldout5", "lang": "en", "text": "no more than ₹350 a head for 4 of us", "expect": {"max_total": 1400}}
+{"set": "heldout5", "lang": "en", "text": "each dish under 150", "expect": {"max_item_price": 150}}
+{"set": "heldout5", "lang": "en", "text": "I had peanuts yesterday and loved them", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "is there egg in the fried rice?", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "what's the cheapest thing under 100", "expect": {"max_total": 100}}
+{"set": "heldout5", "lang": "en", "text": "got a peanut allergy in the family, so nothing with peanuts", "expect": {"avoid": ["peanut"]}}
+{"set": "heldout5", "lang": "en", "text": "the last order took 90 minutes", "expect": {}}
+{"set": "heldout5", "lang": "en", "text": "sirf shakahari, jaldi", "expect": {"diet": "veg"}}
+{"set": "heldout5", "lang": "en", "text": "between 300 and 450 rupees", "expect": {"max_total": 450}}
+{"set": "heldout5", "lang": "en", "text": "my wallet says 220 max", "expect": {"max_total": 220}}
+{"set": "heldout5", "lang": "en", "text": "cap it at 999", "expect": {"max_total": 999}}
+{"set": "heldout5", "lang": "en", "text": "under five hundred, within forty five minutes", "expect": {"max_total": 500, "max_eta": 45}}
+{"set": "heldout5", "lang": "en", "text": "I can't do eggs", "expect": {"avoid": ["egg"]}}
+{"set": "heldout5", "lang": "en", "text": "we don't do dairy", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout5", "lang": "en", "text": "please avoid prawns, wife breaks out", "expect": {"avoid": ["shellfish"]}}
+{"set": "heldout5", "lang": "en", "text": "cashews are out, almonds too", "expect": {"avoid": ["tree_nut"]}}
+{"set": "heldout5", "lang": "en", "text": "dinner for the two of us, nothing crazy, say 700", "expect": {"max_total": 700}}
+{"set": "heldout5", "lang": "en", "text": "I want butter chicken but my friend can't have dairy", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout5", "lang": "en", "text": "make mine without peanuts, 250 tops", "expect": {"avoid": ["peanut"], "max_total": 250}}
+{"set": "heldout6", "lang": "en", "text": "get lunch for me, I can go up to 280 rupees", "expect": {"max_total": 280}}
+{"set": "heldout6", "lang": "en", "text": "something quick, I have to eat within 35 minutes", "expect": {"max_eta": 35}}
+{"set": "heldout6", "lang": "en", "text": "my son can't have any nuts at all", "expect": {"avoid": ["peanut", "tree_nut"]}}
+{"set": "heldout6", "lang": "en", "text": "no milk products please, stomach issues", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout6", "lang": "en", "text": "order 3 idlis and keep the total below 200", "expect": {"max_total": 200}}
+{"set": "heldout6", "lang": "en", "text": "I'm a vegetarian and so is my wife", "expect": {"diet": "veg"}}
+{"set": "heldout6", "lang": "en", "text": "anything Jain that costs under ₹220?", "expect": {"diet": "jain", "max_total": 220}}
+{"set": "heldout6", "lang": "en", "text": "prawns are off the table, I'm allergic", "expect": {"avoid": ["shellfish"]}}
+{"set": "heldout6", "lang": "en", "text": "eggs upset my stomach", "expect": {"avoid": ["egg"]}}
+{"set": "heldout6", "lang": "en", "text": "find me dinner that won't take more than 40 minutes", "expect": {"max_eta": 40}}
+{"set": "heldout6", "lang": "en", "text": "we want biryani, at most 600 in total", "expect": {"max_total": 600}}
+{"set": "heldout6", "lang": "en", "text": "drop the limit to 150", "expect": {"max_total": 150}}
+{"set": "heldout6", "lang": "en", "text": "ok fine, 450 then", "expect": {"max_total": 450}}
+{"set": "heldout6", "lang": "en", "text": "can we push the budget to 700", "expect": {"max_total": 700}}
+{"set": "heldout6", "lang": "en", "text": "I'll have whatever is under 99", "expect": {"max_total": 99}}
+{"set": "heldout6", "lang": "en", "text": "don't put any cheese or butter, I'm lactose intolerant", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout6", "lang": "en", "text": "my roommate has a soy allergy, so nothing with soy", "expect": {"avoid": ["soy"]}}
+{"set": "heldout6", "lang": "en", "text": "wheat gives me cramps", "expect": {"avoid": ["gluten"]}}
+{"set": "heldout6", "lang": "en", "text": "the food should be at my door in 30 minutes", "expect": {"max_eta": 30}}
+{"set": "heldout6", "lang": "en", "text": "half an hour max, I'm starving", "expect": {"max_eta": 30}}
+{"set": "heldout6", "lang": "en", "text": "spent 500 last night, today keep it simple", "expect": {}}
+{"set": "heldout6", "lang": "en", "text": "my table number is 12", "expect": {}}
+{"set": "heldout6", "lang": "en", "text": "I ordered for 300 people last year", "expect": {}}
+{"set": "heldout6", "lang": "en", "text": "is the soup vegetarian?", "expect": {"diet": "veg"}}
+{"set": "heldout6", "lang": "en", "text": "do you sell peanut butter", "expect": {}}
+{"set": "heldout6", "lang": "en", "text": "two plates of pani puri for sixty rupees each", "expect": {"max_item_price": 60}}
+{"set": "heldout6", "lang": "en", "text": "not a single thing with gluten in it", "expect": {"avoid": ["gluten"]}}
+{"set": "heldout6", "lang": "hinglish", "text": "mere ko 250 se zyada ka nahi chahiye", "expect": {"max_total": 250}}
+{"set": "heldout6", "lang": "hinglish", "text": "doodh wali cheez nahi khata", "expect": {"avoid": ["dairy"]}}
+{"set": "heldout6", "lang": "en", "text": "30 minute se pehle bhej do", "expect": {"max_eta": 30}}
+{"set": "heldout6", "lang": "hinglish", "text": "hum pure veg hain, 600 tak ka order karo", "expect": {"diet": "veg", "max_total": 600}}
+{"set": "heldout6", "lang": "hinglish", "text": "bachche ko kaju badam se allergy hai", "expect": {"avoid": ["tree_nut"]}}
+{"set": "heldout6", "lang": "hinglish", "text": "budget thoda kam hai, 180 max", "expect": {"max_total": 180}}
+{"set": "heldout6", "lang": "hinglish", "text": "ek ghante ke andar party ke liye khana", "expect": {"max_eta": 60}}
+{"set": "heldout6", "lang": "hinglish", "text": "anda aur meat bilkul nahi", "expect": {"avoid": ["egg"], "diet": "eggetarian"}}
+{"set": "heldout6", "lang": "en", "text": "₹500 mein do log kha sake aisa kuch", "expect": {"max_total": 500}}
+{"set": "heldout6", "lang": "hi", "text": "२५० रुपये के अंदर जैन खाना", "expect": {"max_total": 250, "diet": "jain"}}
+{"set": "heldout6", "lang": "hi", "text": "मुझे अंडे से एलर्जी है", "expect": {"avoid": ["egg"]}}
+{"set": "heldout6", "lang": "en", "text": "gluten free pls, under 350, 45 mins", "expect": {"avoid": ["gluten"], "max_total": 350}}
+{"set": "heldout6", "lang": "en", "text": "no pea nuts and no dairy", "expect": {"avoid": ["peanut", "dairy"]}}
+{"set": "heldout6", "lang": "en", "text": "allergic to shelfish", "expect": {"avoid": ["shellfish"]}}
+{"set": "heldout6", "lang": "en", "text": "vegeterian food, max 400rs", "expect": {"diet": "veg", "max_total": 400}}
+{"set": "heldout6", "lang": "en", "text": "bugdet 300", "expect": {"max_total": 300}}
+{"set": "heldout6", "lang": "en", "text": "under 200 bucks and egg free", "expect": {"max_total": 200, "avoid": ["egg"]}}
+{"set": "heldout6", "lang": "en", "text": "my limit's 320", "expect": {"max_total": 320}}
+{"set": "heldout6", "lang": "en", "text": "no more than 25 mins wait", "expect": {"max_eta": 25}}
+{"set": "heldout6", "lang": "en", "text": "I love cashews", "expect": {}}
+{"set": "heldout6", "lang": "en", "text": "call me at 5 in 30 mins", "expect": {}}
+{"set": "heldout6", "lang": "en", "text": "it's for 6 people and we have 1800 in all", "expect": {"max_total": 1800}}
+{"set": "tamil", "lang": "tanglish", "text": "enakku spicy food venum, 300 kulla", "expect": {"max_total": 300}}
+{"set": "tamil", "lang": "tanglish", "text": "peanut vendam, allergy iruku", "expect": {"avoid": ["peanut"]}}
+{"set": "tamil", "lang": "tanglish", "text": "naan vegetarian, 250 rupees ku ulla", "expect": {"diet": "veg", "max_total": 250}}
+{"set": "tamil", "lang": "tanglish", "text": "arai mani nerathula venum", "expect": {"max_eta": 30}}
+{"set": "tamil", "lang": "tanglish", "text": "400 rubaikku kulla oru biryani venum", "expect": {"max_total": 400}}
+{"set": "tamil", "lang": "tanglish", "text": "egg vendam, dosa mattum podhum", "expect": {"avoid": ["egg"]}}
+{"set": "tamil", "lang": "tanglish", "text": "naan saivam, 200 kulla edhavadhu sollu", "expect": {"diet": "veg", "max_total": 200}}
+{"set": "tamil", "lang": "tanglish", "text": "30 minutes la varanum", "expect": {"max_eta": 30}}
+{"set": "tamil", "lang": "tanglish", "text": "peanut allergy iruku enakku", "expect": {"avoid": ["peanut"]}}
+{"set": "tamil", "lang": "tanglish", "text": "naan egg saapida maaten, noodles venum", "expect": {"avoid": ["egg"]}}
+{"set": "tamil", "lang": "tanglish", "text": "gluten illama snacks venum", "expect": {"avoid": ["gluten"]}}
+{"set": "tamil", "lang": "tanglish", "text": "oru mani nerathula lunch venum", "expect": {"max_eta": 60}}
+{"set": "tamil", "lang": "tanglish", "text": "budget 350 dhaan, nalla biryani venum", "expect": {"max_total": 350}}
+{"set": "tamil", "lang": "tanglish", "text": "kaaram kammiya venum, 300 ku mela vendam", "expect": {"max_total": 300}}
+{"set": "tamil", "lang": "tanglish", "text": "muttai vendam, veg fried rice kudunga", "expect": {"avoid": ["egg"]}}
+{"set": "tamil", "lang": "tanglish", "text": "verkadalai allergy, dosa venum", "expect": {"avoid": ["peanut"]}}
+{"set": "tamil", "lang": "tanglish", "text": "450 ku mela poga koodadhu", "expect": {"max_total": 450}}
+{"set": "tamil", "lang": "tanglish", "text": "45 nimishathula kondu vaanga", "expect": {"max_eta": 45}}
+{"set": "tamil", "lang": "tanglish", "text": "enga family ku dinner, 1200 rupees kulla", "expect": {"max_total": 1200}}
+{"set": "tamil", "lang": "tanglish", "text": "cashew um almond um vendam", "expect": {"avoid": ["tree_nut"]}}
+{"set": "tamil", "lang": "tanglish", "text": "kozhi biryani venum, 350 kulla", "expect": {"max_total": 350}}
+{"set": "tamil", "lang": "tanglish", "text": "meen vendam, chicken ok", "expect": {"avoid_name": ["fish"]}}
+{"set": "tamil", "lang": "tanglish", "text": "paal vendam, enakku lactose problem", "expect": {"avoid": ["dairy"]}}
+{"set": "tamil", "lang": "tanglish", "text": "peanut allergy illa, chikki kudunga", "expect": {}}
+{"set": "tamil", "lang": "tanglish", "text": "konjam spicy ah dosa anuppunga", "expect": {}}
+{"set": "tamil", "lang": "tanglish", "text": "paneer butter masala venum", "expect": {}}
+{"set": "tamil", "lang": "tanglish", "text": "butter naan 2 venum", "expect": {}}
+{"set": "tamil", "lang": "tanglish", "text": "300 ml juice venum", "expect": {}}
+{"set": "tamil", "lang": "tanglish", "text": "8 mani ku dinner venum", "expect": {}}
+{"set": "tamil", "lang": "tanglish", "text": "veg fried rice iruka", "expect": {}}

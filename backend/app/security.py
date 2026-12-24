@@ -1,7 +1,9 @@
 """Passwords, web session JWTs and opaque MCP API tokens."""
+import base64
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 import bcrypt
 import jwt
@@ -15,15 +17,29 @@ JWT_ALG = "HS256"
 API_TOKEN_PREFIX = "twg_"
 
 
+def _fitted(password: str) -> bytes:
+    """bcrypt reads 72 bytes and ignores the rest, so a longer password is hashed first and counts in full."""
+    raw = password.encode()
+    return raw if len(raw) <= 72 else base64.b64encode(hashlib.sha256(raw).digest())
+
+
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode()[:72], bcrypt.gensalt()).decode()
+    return bcrypt.hashpw(_fitted(password), bcrypt.gensalt()).decode()
 
 
 def verify_password(password: str, hashed: str) -> bool:
+    raw = password.encode()
     try:
-        return bcrypt.checkpw(password.encode()[:72], hashed.encode())
+        return bcrypt.checkpw(_fitted(password), hashed.encode()) or (
+            len(raw) > 72 and bcrypt.checkpw(raw[:72], hashed.encode()))         # an account from before long passwords counted in full
     except ValueError:
         return False
+
+
+@lru_cache(maxsize=1)
+def no_password() -> str:
+    """The hash of a password nobody has. Checking against it takes as long as a real check, so the answer's timing doesn't tell which emails exist."""
+    return hash_password(secrets.token_urlsafe(24))
 
 
 # ---------------------------------------------------------------- JWTs

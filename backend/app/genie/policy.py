@@ -18,7 +18,7 @@ _ORDER_IT = [      # a yes that can only be about the order
 _YES = [
     r"y+e+s+", r"y", r"ye+a+h?", r"yep", r"yup", r"ya+", r"sure", r"o+k+", r"okay+", r"k", r"alright", r"all right", r"go ahead", r"go for it", r"do it",
     r"do that", r"please do", r"proceed", r"(?:sounds|looks|all) good", r"perfect", r"absolutely", r"definitely", r"of course", r"correct", r"done",
-    r"h+a+n*", r"ji", r"th?ee?k(?: hai)?", r"kar(?:o|do| ?do| ?de| ?dena| ?dijiye)", r"chalega", r"bilkul", r"pakka", r"sahi(?: hai)?", r"zaroor",
+    r"h+a+n*", r"ji", r"th?(?:ee?|i+)k(?: hai)?", r"kar(?:o|do| ?do| ?de| ?dena| ?dijiye)", r"chalega", r"bilkul", r"pakka", r"sahi(?: hai)?", r"zaroor",
 ]
 _NO = [
     r"no+", r"nope", r"na+h+", r"do ?nt", r"do not", r"stop", r"wait", r"hold on", r"not (?:now|yet|today)", r"later", r"nahi+n?", r"mat", r"ruko?", r"baad mein",
@@ -143,7 +143,8 @@ def asks_to_cancel(text: str) -> bool:
     return bool(_CANCEL_RE.search(text or ""))
 
 
-_BROWSE_RE = re.compile(r"\?|\b(?:show|list|menu|what|which|suggest|ideas?|tell me|compare|kya|dikhao|dikha|batao|bata|konsa|kaunsa)\b", re.I)
+_BROWSE_RE = re.compile(r"\?|\b(?:show|find|search|look(?:ing)? for|browse|recommend|list|menu|options|what|which|suggest|ideas?|tell me|compare|"
+                        r"kya|dikhao|dikha|batao|bata|dhoo?ndh?\w*|konsa|kaunsa)\b", re.I)
 _ORDER_RE = re.compile(r"\b(?:order|get me|bring|buy|i want|i need|i'd like|give me|mangwa\w*|manga\w*|bhej\w*|chahiye)\b", re.I)
 
 
@@ -155,10 +156,26 @@ def _covers(words: list[str], hit: dict) -> bool:
 
 CLAIMS_ACTION_RE = re.compile(r"\b(?:order preview|preview of your order|i(?:['’]ve| have) (?:gone ahead|added|put|placed|ordered|prepared|set up))\b", re.I)
 HINDI_SCRIPT_RE = re.compile(r"[\u0900-\u097F]")
+# Orders are placed by code, and code says so. From the LLM, "your order is confirmed" is about an earlier order, or it isn't true.
+_ORDERED_RE = re.compile(
+    r"\border\b[^.!?\n]{0,40}\b(?:is|has been|was|been|now|successfully|just)\b[^.!?\n]{0,20}\b(?:placed|confirmed|booked|accepted|on (?:its|the) way|out for delivery)\b"
+    r"|\b(?:i|we)(?:['’]ve| have)? (?:just |now |successfully |already |gone ahead and )*(?:placed|ordered|booked|confirmed)\b|\border (?:placed|confirmed|booked)\b"
+    r"|\border (?:place |confirm |book )?(?:ho (?:gaya|gayi|chuka)|kar di?ya|lag gaya)\b|ऑर्डर[^।!?\n]{0,20}(?:हो गया|हो चुका|कर दिया)", re.I)
+_NOT_ORDERED_RE = re.compile(r"n['’]t\b|\b(?:not|no|nothing|never|once|when|after|until|till|before|if|will|would|can|could|should|shall|to (?:get|have|be)|yet|nahi+n?|jab|agar|baad)\b|नहीं|जब|बाद", re.I)
+_ONLY_IF_RE = re.compile(r"\b(?:once|when|after|until|if|unless|as soon as|jab|agar|baad)\b|जब|बाद", re.I)
 
 
-def reply_problem(user_text: str, reply: str, acted: bool) -> str | None:
-    """Things a closing reply must not do, as an instruction to the LLM. `acted`: the cart changed in this turn."""
+def claims_order(reply: str) -> bool:
+    """Does it say that an order has been placed? "Once your order is placed" doesn't."""
+    return any((m := _ORDERED_RE.search(s)) and not _NOT_ORDERED_RE.search(s[:m.end()]) and not _ONLY_IF_RE.search(s[m.end():])
+               for s in re.split(r"(?<=[.!?।])\s+|\n+", reply or ""))
+
+
+def reply_problem(user_text: str, reply: str, acted: bool, ordered: bool = False) -> str | None:
+    """Things a closing reply must not do, as an instruction to the LLM. `acted`: the cart changed in this turn. `ordered`: there is an order to talk about."""
+    if claims_order(reply) and not ordered:
+        return ("You wrote that an order is placed, but nothing has been ordered. The app places an order only after the user says yes to a preview. "
+                "Reply without claiming it, or call preview_order if the cart is ready.")
     if CLAIMS_ACTION_RE.search(reply) and not acted:
         return ("You wrote that you added or previewed something, but no tool did that in this turn. Call add_to_cart and preview_order now, "
                 "or reply without claiming it.")

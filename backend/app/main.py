@@ -3,22 +3,21 @@ import contextlib
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import web
 from app.api import genie_routes, routes
 from app.config import get_settings
 from app.mcp_server import mcp, mcp_http_app
 from app.seed import seed
-from app.services.errors import DomainError
+from app.services import catalog
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("twiggy")
 settings = get_settings()
-if settings.jwt_secret == "dev-only-change-me":
-    log.warning("JWT_SECRET is the development default. Set a long random JWT_SECRET in production.")
 
 mcp_app = mcp_http_app()
 
@@ -26,6 +25,7 @@ mcp_app = mcp_http_app()
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     log.info("seed: %s", seed())
+    catalog.food_words(), catalog.cuisines()       # read once here, not in the middle of someone's chat
     async with mcp.session_manager.run():
         yield
 
@@ -39,13 +39,7 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Mcp-Session-Id"],
 )
-
-
-@app.exception_handler(DomainError)
-async def domain_error_handler(_: Request, exc: DomainError):
-    return JSONResponse(status_code=exc.http_status, content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}})
-
-
+web.install(app)
 app.include_router(routes.router)
 app.include_router(genie_routes.router)
 

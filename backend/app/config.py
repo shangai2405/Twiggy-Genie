@@ -4,13 +4,18 @@ Every constant that affects behaviour (ETA maths, guardrail thresholds,
 simulator speed) lives here so it is documented in one place and can be
 changed without touching code.
 """
+import logging
 import os
+import secrets
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_JWT_SECRET = "dev-only-change-me"
+PUBLISHED_SECRETS = (DEFAULT_JWT_SECRET, "change-me-to-a-long-random-string")      # here and in .env.example
 
 
 class Settings(BaseSettings):
@@ -18,7 +23,7 @@ class Settings(BaseSettings):
 
     # --- infrastructure -------------------------------------------------
     database_url: str = f"sqlite:///{BACKEND_DIR / 'twiggy.db'}"
-    jwt_secret: str = "dev-only-change-me"
+    jwt_secret: str = DEFAULT_JWT_SECRET
     jwt_ttl_minutes: int = 60 * 24 * 7
     public_base_url: str = "http://localhost:8000"
     extra_restaurant_fee: int = 40            # rupees, for a second restaurant in the same order
@@ -42,6 +47,13 @@ class Settings(BaseSettings):
     enforce_open_hours: bool = False          # is_open is always enforced; open_hours only if True
     sim_speed: float = 10.0                   # 10 = a 30-minute order finishes in 3 real minutes
 
+    # --- rate limits (0 = off), see limits.py -----------------------------
+    max_login_failures: int = 10              # per account and address, in 5 minutes
+    max_signups_per_minute: int = 20          # per address
+    max_eval_tokens_per_minute: int = 120     # per address; graders make one user per test case
+    max_chat_messages_per_minute: int = 20    # per user; each one costs LLM quota
+    max_voice_messages_per_minute: int = 10   # per user
+
     # --- eval / admin ---------------------------------------------------
     eval_token_enabled: bool = True
     admin_key: str = ""                       # enables /api/admin/* when set
@@ -51,6 +63,10 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "gemini-flash-latest"
     llm_fallback_models: str = ""             # comma-separated; tried in order on 429/5xx
+    # A second provider, tried when no model of the first one answers. All models of one provider share a quota, and it runs out for all at once.
+    llm2_base_url: str = ""
+    llm2_api_key: str = ""
+    llm2_models: str = ""                     # comma-separated
     llm_request_timeout_seconds: float = 25   # one HTTP call to the provider
     llm_hedge_seconds: float = 6              # no answer yet: start the next model alongside, first answer wins
     llm_call_budget_seconds: float = 60       # all retries/fallbacks for one model step
@@ -70,10 +86,19 @@ class Settings(BaseSettings):
         return self.genie_mcp_url or f"http://127.0.0.1:{os.environ.get('PORT', '8000')}/mcp"
 
     @property
+    def is_local(self) -> bool:
+        return (urlsplit(self.public_base_url).hostname or "").lower() in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    s = Settings()
+    if s.jwt_secret in PUBLISHED_SECRETS and not s.is_local:
+        # Everyone can read these in the public code, and sign themselves in as anybody with one.
+        logging.getLogger("twiggy").error("JWT_SECRET isn't set. Using a random one, so everybody has to log in again whenever the server restarts.")
+        s.jwt_secret = secrets.token_urlsafe(48)
+    return s

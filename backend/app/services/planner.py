@@ -94,6 +94,14 @@ def assign(row: OrderPlan, dish_id: str, name: str, quantity: int) -> None:
     row.assigned = {**(row.assigned or {}), dish_id: who}
 
 
+def unassign(row: OrderPlan, dish_id: str, name: str) -> int:
+    """Take a dish away from one person. Returns how many they had."""
+    who = shares(row, dish_id)
+    had = who.pop(name, 0)
+    row.assigned = {**{k: v for k, v in (row.assigned or {}).items() if k != dish_id}, **({dish_id: who} if who else {})}
+    return had
+
+
 def trim(row: OrderPlan | None, dish_id: str, quantity: int) -> None:
     """The dish's quantity went down: take it from the people added last."""
     who = shares(row, dish_id)
@@ -114,7 +122,7 @@ def conflicts(user: User, people: list[dict], dish: Dish) -> list[str]:
     out = []
     for p in people:
         avoid = list(dict.fromkeys([*p["allergens"], *(user.allergens or [])]))
-        v = rules.check_dish(p["diet"], avoid, dish.veg_type, dish.jain_friendly, dish.allergens or [])
+        v = rules.check_dish(p["diet"], avoid, dish.veg_type, dish.jain_friendly, dish.allergens)
         if not v.safe:
             out.append(f"{p['name']}: {rules.explain_reasons(v.reasons)}")
         out += [f"{p['name']}: asked for no {n}" for n in p.get("avoid_names", []) if n in dish.name.lower()]

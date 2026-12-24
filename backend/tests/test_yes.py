@@ -27,7 +27,7 @@ def test_only_a_message_that_is_nothing_but_a_yes_is_a_yes(kind, texts):
 
 
 def test_no_order_request_is_ever_a_yes():
-    """None of the 364 labelled requests may confirm a waiting order, with or without a yes in front."""
+    """None of the 661 labelled requests may confirm a waiting order, with or without a yes in front."""
     lines = (Path(__file__).parents[1] / "evals/data/utterances.jsonl").read_text().splitlines()
     texts = [json.loads(line)["text"] for line in lines]
     assert not [t for t in texts for p in ("", "yes ", "ok, ", "haan ") if classify_reply(p + t) == "affirm"]

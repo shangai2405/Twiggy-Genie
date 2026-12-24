@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from app import db as dbmod
 from app.db import Base, session_scope
 from app.models import Dish, Restaurant
-from app.services.rules import scrub_merchant_text
+from app.services.rules import listed, scrub_merchant_text
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -44,7 +44,7 @@ def seed(force: bool = False) -> dict:
             db.add(Dish(
                 id=d["id"], restaurant_id=d["restaurant_id"], name=d["name"], veg_type=d["veg_type"],
                 jain_friendly=bool(d["jain_friendly"]), spice_level=int(d["spice_level"]),
-                allergens=list(d.get("allergens") or []), price=int(d["price"]),
+                allergens=listed(d.get("allergens")), price=int(d["price"]),
                 prep_minutes=int(d["prep_minutes"]), rating=float(d["rating"]),
             ))
         return {"seeded": True, "restaurants": len(restaurants), "dishes": len(dishes), "injection_flagged": flagged}

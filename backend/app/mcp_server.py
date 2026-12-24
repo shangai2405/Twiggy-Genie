@@ -5,6 +5,7 @@ allergens, closed restaurants, confirmation ids, ₹2,000 re-confirmation)
 are enforced inside those services, so an MCP client gets exactly the same
 protection as the Genie web app, whatever its prompt says.
 """
+import logging
 from collections.abc import Callable
 from typing import Annotated, Literal, TypeVar
 
@@ -17,6 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import security
@@ -37,9 +39,10 @@ from app.schemas import (
 )
 from app.services import cart as cart_svc
 from app.services import catalog, ledger, orders, planner, users
-from app.services.errors import DomainError
+from app.services.errors import DomainError, from_database
 
 T = TypeVar("T")
+log = logging.getLogger("twiggy.mcp")
 
 INSTRUCTIONS = """Twiggy food delivery for one signed-in user (the bearer token decides who).
 Flow: get_profile -> declare_intent(user's words) -> search_restaurants / get_menu -> add_to_cart -> view_cart
@@ -114,6 +117,9 @@ async def _as_user(fn: Callable[[Session, User], T]) -> T:
         return await anyio.to_thread.run_sync(work)
     except DomainError as e:
         raise ToolError(e.as_text()) from None
+    except SQLAlchemyError as e:
+        log.error("tool call failed: %s", e, exc_info=e)
+        raise ToolError(from_database(e).as_text()) from None
 
 
 async def _hear(user_request: str | None) -> None:
@@ -148,7 +154,7 @@ async def declare_intent(
     continues_previous: Annotated[bool | None, Field(description="True if this message answers your question or edits the current request, so earlier limits stay; false for a new request. Leave out to let the server decide.")] = None,
 ) -> IntentResult:
     """Tell the server what the user asked for, before searching. It reads the limits out of their words itself
-    (English, Hindi or Hinglish), compares them with your reading, and holds the cart to them until the order is placed.
+    (English, Hindi, Hinglish or Tamil-English), compares them with your reading, and holds the cart to them until the order is placed.
     Returns every limit in force, anything the menu data can't check (tell the user), and any disagreement with you."""
     def work(db: Session, u: User) -> IntentResult:
         items = cart_svc.items_for(db, u)
@@ -172,7 +178,7 @@ async def search_restaurants(
     max_spice: Annotated[int | None, Field(ge=0, le=5, description="Maximum spice level, 0-5 (use 2 for 'mild')")] = None,
     exclude_allergens: Annotated[list[str] | None, Field(description="Extra allergens to avoid for this request only (profile allergens are always excluded)")] = None,
     sort: Annotated[Literal["relevance", "eta", "rating", "price"], Field(description="Ordering of restaurants")] = "relevance",
-    limit: Annotated[int, Field(ge=1, le=20)] = 8,
+    limit: Annotated[int, Field(ge=1, le=20, description="How many restaurants to return")] = 8,
     user_request: UserRequest = None,
 ) -> SearchResult:
     """Find open restaurants in the user's city with dishes that match, are safe for the user's diet
@@ -199,7 +205,7 @@ async def get_menu(
 async def add_to_cart(
     dish_id: Annotated[str, Field(description="Dish id such as D0001")],
     quantity: Annotated[int, Field(ge=1, le=20, description="How many to add (adds to any existing quantity)")] = 1,
-    replace_cart: Annotated[bool, Field(description="Empty the cart first: the user wants this instead of what is in it")] = False,
+    replace_cart: Annotated[bool, Field(description="Empty the cart first: the user wants this instead of what is in it. With for_person, only that person's dishes make way")] = False,
     second_restaurant: Annotated[bool, Field(description="Keep the cart and add a second restaurant to the same delivery for an extra fare: the user wants this as well, and the cart's restaurant doesn't have it")] = False,
     for_person: Annotated[str | None, Field(description="In a group order: who this dish is for, as named in plan_order")] = None,
 ) -> CartView:
@@ -257,13 +263,13 @@ async def remove_from_cart(dish_id: Annotated[str, Field(description="Dish id to
 
 @mcp.tool(annotations=CART_WRITE)
 async def clear_cart() -> CartView:
-    """Empty the cart."""
+    """Remove everything from the cart, and end the group order if there is one. Returns the empty cart."""
     return await _as_user(lambda db, u: cart_svc.clear(db, u))
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def view_cart() -> CartView:
-    """The current cart: items, total (no extra fees), ETA and warnings (closed restaurant, over budget, above ₹2,000)."""
+    """The current cart: items, total (with the extra fare for a second restaurant, if there is one), ETA and warnings (closed restaurant, over budget, above ₹2,000)."""
     return await _as_user(lambda db, u: cart_svc.view(db, u))
 
 
@@ -278,8 +284,8 @@ async def preview_order(
     """Re-check the cart against every rule and return a priced preview with a confirmation_id
     (valid 5 minutes, single use, tied to this exact cart). Show the preview to the user and wait for
     an explicit yes before place_order. `required_acknowledgements` lists any extra confirmation
-    (HIGH_VALUE above ₹2,000, OVER_BUDGET above the default budget, CONSTRAINT_OVERRIDE past something they said)
-    the user must give first. Fails with CONSTRAINT_MISMATCH if the cart contradicts the user's own words."""
+    (HIGH_VALUE above ₹2,000, OVER_BUDGET above the default budget, CONSTRAINT_OVERRIDE past something they said,
+    DIET_EXCEPTION for a guest's dish that the account's own diet rules out) the user must give first. Fails with CONSTRAINT_MISMATCH if the cart contradicts the user's own words."""
     await _hear(user_request)
     return await _as_user(lambda db, u: orders.preview(db, u, max_total, max_eta_minutes, avoid_allergens, override_constraints))
 
@@ -287,7 +293,7 @@ async def preview_order(
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True))
 async def place_order(
     confirmation_id: Annotated[str, Field(description="The confirmation_id returned by preview_order")],
-    acknowledgements: Annotated[list[Literal["HIGH_VALUE", "OVER_BUDGET", "CONSTRAINT_OVERRIDE"]], Field(description="Codes from required_acknowledgements that the user has explicitly re-confirmed. Never fill these in without asking.")] = [],  # noqa: B006
+    acknowledgements: Annotated[list[Literal["HIGH_VALUE", "OVER_BUDGET", "CONSTRAINT_OVERRIDE", "DIET_EXCEPTION"]], Field(description="Codes from required_acknowledgements that the user has explicitly re-confirmed. Never fill these in without asking.")] = [],  # noqa: B006
 ) -> OrderOut:
     """Place the order the user just approved. Only works with a valid, unexpired, unused confirmation_id
     from preview_order for the unchanged cart. Call it ONLY after the user explicitly said yes to the

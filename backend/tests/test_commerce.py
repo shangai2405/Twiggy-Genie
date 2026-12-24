@@ -49,6 +49,30 @@ def test_mood_words_relax_query_but_keep_safety(make_user):
         assert exact.applied_filters.get("query_relaxed") is None
 
 
+def test_an_empty_search_names_the_closest_dish(make_user):
+    """Live, 24 Dec: "a dessert under 150" in Hyderabad, where nothing veg and nut-free is that cheap. "Try a broader query" had the model
+    search 16 times, and the user never heard what the cheapest one costs."""
+    uid = make_user(diet="veg", allergens=["tree_nut"], city="Hyderabad")
+    with session_scope() as db:
+        u = db.get(User, uid)
+        fits = [d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Hyderabad", Restaurant.is_open.is_(True), Dish.veg_type == "veg")
+                if "tree_nut" not in d.allergens]
+        cheapest = min(d.price for d in fits)
+        assert cheapest > 150
+        for query in (None, "dessert", "kulfi"):          # nothing there has these names, so both end up looking at everything
+            res = catalog.search(db, u, query=query, max_price=150)
+            assert res.restaurants == [] and res.excluded_dish_counts["over_max_price"] == len(fits), query
+            assert f"₹{cheapest}," in res.note and "searching again won't help" in res.note and "broader" not in res.note, res.note
+        named = next(d for d in fits if d.price == cheapest and d.name in res.note)
+        assert named.restaurant.name in res.note
+        assert "closest" not in catalog.search(db, u, query="biryani", max_price=100).note     # every biryani there has nuts or meat, and a chaat from Biryani Hub isn't one
+        u.allergens = []
+        assert "Biryani" in catalog.search(db, u, query="biryani", max_price=100).note.split("closest")[1].split(",")[0]
+        assert "closest" not in catalog.search(db, u, min_spice=9).note                       # not spicy enough: no price or minutes to talk about
+        quick = catalog.search(db, u, max_eta_minutes=5).note                                 # and the same for time
+        assert f"{min(d.eta_minutes for r in catalog.search(db, u, limit=20, sort='eta').restaurants for d in r.matching_dishes)} min" in quick
+
+
 def test_search_filters_and_eta(make_user):
     uid = make_user(diet="veg", allergens=["peanut"], city="Bengaluru")
     with session_scope() as db:
