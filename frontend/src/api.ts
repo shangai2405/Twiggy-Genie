@@ -42,7 +42,7 @@ export type Preview = {
   eta_minutes: number;
   expires_at: string;
   deliver_to: { line: string; city: string };
-  required_acknowledgements: { code: string; message: string }[];
+  required_acknowledgements: { code: string; message: string; dishes?: string[] }[];
 } & OrderExtras;
 /** One of the two restaurants in an order, with its own progress. */
 export type Kitchen = { id: string; name: string; dishes: string[]; status: string; minutes_to_ready: number };
@@ -66,6 +66,7 @@ export type Profile = {
   allergens: string[];
   city: string;
   address_line: string;
+  address_is_default?: boolean;            // no address given yet: orders go to the city centre
   default_budget: number;
   meal_slot: string;
   usual_orders: { restaurant_name: string; dish_name: string; times_ordered: number }[];

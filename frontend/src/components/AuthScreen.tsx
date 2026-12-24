@@ -10,8 +10,8 @@ const DIETS = [
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 export const ALLERGENS = ["peanut", "tree_nut", "dairy", "gluten", "soy", "egg", "shellfish"];
 
-export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => void }) {
-  const [mode, setMode] = useState<"login" | "signup">("signup");
+export default function AuthScreen({ onAuthed, notice }: { onAuthed: (p: Profile) => void; notice?: string }) {
+  const [mode, setMode] = useState<"login" | "signup">(notice ? "login" : "signup");
   const [form, setForm] = useState({ name: "", email: "", password: "", diet: "veg", city: "Bengaluru", default_budget: 500, address_line: "" });
   const [allergens, setAllergens] = useState<string[]>([]);
   const [error, setError] = useState("");
@@ -53,9 +53,22 @@ export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => voi
           <button type="button" className={mode === "signup" ? "on" : ""} onClick={() => setMode("signup")}>Sign up</button>
           <button type="button" className={mode === "login" ? "on" : ""} onClick={() => setMode("login")}>Log in</button>
         </div>
-        {mode === "signup" && <input placeholder="Your name" value={form.name} onChange={(e) => set("name", e.target.value)} />}
-        <input type="email" required placeholder="Email" value={form.email} onChange={(e) => set("email", e.target.value)} />
-        <input type="password" required minLength={8} placeholder="Password (8+ characters)" value={form.password} onChange={(e) => set("password", e.target.value)} />
+        {notice && <div className="err" role="alert">{notice}</div>}
+        {mode === "signup" && (
+          <div>
+            <label htmlFor="name">Your name</label>
+            <input id="name" autoComplete="name" maxLength={120} value={form.name} onChange={(e) => set("name", e.target.value)} />
+          </div>
+        )}
+        <div>
+          <label htmlFor="email">Email</label>
+          <input id="email" type="email" required autoComplete="email" value={form.email} onChange={(e) => set("email", e.target.value)} />
+        </div>
+        <div>
+          <label htmlFor="password">Password{mode === "signup" && " (8 or more characters)"}</label>
+          <input id="password" type="password" required minLength={8} maxLength={128} autoComplete={mode === "signup" ? "new-password" : "current-password"}
+            value={form.password} onChange={(e) => set("password", e.target.value)} />
+        </div>
         {mode === "signup" && (
           <>
             <label id="diet">Diet</label>
@@ -82,13 +95,16 @@ export default function AuthScreen({ onAuthed }: { onAuthed: (p: Profile) => voi
               </div>
               <div>
                 <label htmlFor="budget">Default budget (₹)</label>
-                <input id="budget" type="number" min={50} value={form.default_budget} onChange={(e) => set("default_budget", Number(e.target.value))} />
+                <input id="budget" type="number" min={50} max={100000} value={form.default_budget} onChange={(e) => set("default_budget", Number(e.target.value))} />
               </div>
             </div>
-            <input placeholder="Delivery address (e.g. 12th Main, Indiranagar)" value={form.address_line} onChange={(e) => set("address_line", e.target.value)} />
+            <div>
+              <label htmlFor="address">Delivery address</label>
+              <input id="address" autoComplete="street-address" maxLength={255} placeholder="e.g. 12th Main, Indiranagar" value={form.address_line} onChange={(e) => set("address_line", e.target.value)} />
+            </div>
           </>
         )}
-        {error && <div className="err">{error}</div>}
+        {error && <div className="err" role="alert">{error}</div>}
         <button className="primary" disabled={busy}>{busy ? "…" : mode === "signup" ? "Create account" : "Log in"}</button>
       </form>
     </div>

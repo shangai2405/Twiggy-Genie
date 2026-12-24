@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import Markdown from "./Markdown";
+import Markdown, { stripMarkdown } from "./Markdown";
 import type { Plan } from "../api";
 import { Plate } from "../food";
 import { listen, type VoicePhase, type VoiceProblem } from "../voice";
@@ -128,6 +128,10 @@ export default function Chat({ items, busy, onSend, firstName, diet, city, order
     // braces matter: newer browsers return a Promise from scrollIntoView, which React would treat as a cleanup
     if (items.length) endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [items]);
+  useEffect(() => {                                       // the box was switched off while Genie answered. Not on a phone: the keyboard would cover the reply
+    if (!busy && items.length && document.activeElement === document.body && window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy]);
 
   function submit(t = text) {
     const v = t.trim();
@@ -161,6 +165,7 @@ export default function Chat({ items, busy, onSend, firstName, diet, city, order
   const lastPlan = items.map((i) => i.kind).lastIndexOf("plan");
   const planOpen = !!lastAssistant?.quick?.some((q) => q.startsWith("Option "));      // Genie's latest message still offers the options
   const lastIsAssistant = items.length > 0 && items[items.length - 1].kind === "assistant";
+  const newest = items[items.length - 1];
 
   return (
     <main className="chat">
@@ -192,6 +197,7 @@ export default function Chat({ items, busy, onSend, firstName, diet, city, order
         )}
         <div ref={endRef} />
       </div>
+      <div className="unseen" role="status">{busy ? "Genie is thinking" : newest && "text" in newest && newest.kind !== "user" ? stripMarkdown(newest.text) : ""}</div>
       {orderBar}
       {notice && <p className="notice" role="alert">{notice}<button type="button" onClick={() => setNotice("")}>OK</button></p>}
       <form className={voice ? "composer hearing" : "composer"} onSubmit={(e) => { e.preventDefault(); submit(); }}>
