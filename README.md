@@ -315,6 +315,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ```bash
 cd backend && pytest -q                                   # 389 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
+cd ../frontend && npm ci && npm test                      # 9 tests, the web app in a simulated browser
 ```
 
 The suite covers:
@@ -335,6 +336,7 @@ The suite covers:
 - the parser: accuracy floors per kind of limit, no false alarms on any dish or restaurant name, and thousands of random phrase combinations
 - which messages start a new request and which keep the limits: small talk, "make it ₹350", an hour of chatting, "try again" after an outage
 - what an LLM may not do, whatever it sends: rewrite the user's words, call tools it wasn't offered, announce an order that doesn't exist
+- the web app: visible labels, what a screen reader hears, where the cursor goes, an expired session, a reload with a preview waiting, a voice that has to stop
 - hostile and broken input: oversized bodies, NUL characters, NaN, 73-character passwords, password guessing, a database that is down
 - Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, none when the request is clear, refused cancels, and a stream that always ends with a reply or an error
 
