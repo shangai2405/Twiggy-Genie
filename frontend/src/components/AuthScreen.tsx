@@ -38,7 +38,7 @@ export default function AuthScreen({ onAuthed, notice }: { onAuthed: (p: Profile
     <>
     <div className="top"><div className="brand"><span className="lamp" aria-hidden="true">🧞</span>Twiggy Genie</div></div>
     <div className="awning" aria-hidden="true"><i /></div>
-    <div className="auth-wrap">
+    <main className="auth-wrap">
       <div className="auth-hero">
         <h1>Say it. Genie orders it.</h1>
         <p>Tell Genie what you feel like eating. It keeps to your diet, allergies and budget, and never orders without your yes.</p>
@@ -107,7 +107,7 @@ export default function AuthScreen({ onAuthed, notice }: { onAuthed: (p: Profile
         {error && <div className="err" role="alert">{error}</div>}
         <button className="primary" disabled={busy}>{busy ? "…" : mode === "signup" ? "Create account" : "Log in"}</button>
       </form>
-    </div>
+    </main>
     </>
   );
 }

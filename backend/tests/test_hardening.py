@@ -161,6 +161,15 @@ def test_security_headers(live_server):
     assert "script-src 'self'" in policy and "unsafe" not in policy and "frame-ancestors 'none'" in policy
 
 
+def test_browsers_never_keep_an_old_page(live_server):
+    """The page names its files by their content. Kept across a deploy, it would ask for files that no longer exist."""
+    page = httpx.get(live_server)
+    assert page.headers["cache-control"] == "no-cache"
+    if script := re.search(r'src="(/assets/[^"]+)"', page.text):         # there is a build
+        assert "immutable" in httpx.get(live_server + script[1]).headers["cache-control"]
+    assert "cache-control" not in httpx.get(f"{live_server}/assets/not-there-yet.js").headers      # a 404 during a deploy must not stay
+
+
 def test_a_database_outage_is_said_in_words(live_server, monkeypatch):
     token = _eval_token(live_server)
 

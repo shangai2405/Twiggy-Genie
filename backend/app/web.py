@@ -21,11 +21,15 @@ PAGE_POLICY = ("default-src 'self'; script-src 'self' blob:; worker-src 'self' b
 DATA_POLICY = "default-src 'none'; frame-ancestors 'none'"
 
 
-def _headers(path: str) -> dict[str, str]:
+def _headers(path: str, status: int) -> dict[str, str]:
     out = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
            "Permissions-Policy": "microphone=(self), camera=(), geolocation=()"}
     if not path.startswith(DOCS):
         out["Content-Security-Policy"] = PAGE_POLICY if path == "/" or path.startswith("/assets/") else DATA_POLICY
+    if path == "/":                                             # after a deploy, an old page would ask for files that are gone
+        out["Cache-Control"] = "no-cache"
+    elif path.startswith("/assets/") and status == 200:         # their names change with their content
+        out["Cache-Control"] = "public, max-age=31536000, immutable"
     if get_settings().public_base_url.startswith("https://"):
         out["Strict-Transport-Security"] = "max-age=31536000"
     return out
@@ -45,7 +49,7 @@ class Guard:
         async def start(message):
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                for name, value in _headers(path).items():
+                for name, value in _headers(path, message["status"]).items():
                     headers.setdefault(name, value)
             await send(message)
 
