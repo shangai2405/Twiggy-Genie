@@ -11,7 +11,7 @@ from tests.test_genie import FakeLLM, _fresh_model_health, call, last_tool, repl
 
 YES = """yes|Yes!|YES 🙏|y|k|yes please|Yes, place it|Yes, confirm|yes place the order|ok|okay go ahead|sure, go ahead and place it|yep do it|yeah that works|confirm|done
 perfect, order it|yes i want to spend that|yes again|sounds good, thanks|yes thank you|that's fine, place it|let's do it|ok this is perfect|yes looks amazing
-haan|haan ji|haan haan|Haan, order karo|Haan, pakka|haan kar do|haan bas|theek hai|kar do|kar do na|order kar do|order place kar do|chalega|bilkul|phir se yes|haan bhai bhej do
+haan|haan ji|haan haan|Haan, order karo|Haan, pakka|haan kar do|haan bas|theek hai|thik hai|kar do|kar do na|order kar do|order place kar do|chalega|bilkul|phir se yes|haan bhai bhej do
 haan mangwa do|ok bhai jaldi bhejo|हाँ|हां जी|ठीक है|हाँ, ऑर्डर करो|हाँ, पक्का"""
 NO = "no|nope|no thanks|No|don't|don't place it|wait|stop|not now|never mind|cancel|no, cancel it|ok cancel it|nahi|Nahi|nahi chahiye|rehne do|नहीं|नहीं चाहिए|मत करो"
 OTHER = """yes option 2|ok, option 3 please|yes, the second one|yes cheapest one|yes for two people|ok 2 of them|ok make it 3|yes but make it two|yes and one more|ok add a coke
