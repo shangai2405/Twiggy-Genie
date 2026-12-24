@@ -77,6 +77,8 @@ Genie can use any OpenAI-compatible chat API. The default is Google's Gemini Ope
 
 To use Groq instead, see the commented lines in `.env.example`. Free-tier rate limits change often, so check your provider's limits page before a long eval run. `run_evals.py --sleep` helps you stay under them.
 
+All models of one provider share its quota, and when that runs out, the models in `LLM_FALLBACK_MODELS` are out as well. Set `LLM2_BASE_URL`, `LLM2_API_KEY` and `LLM2_MODELS` to add a second provider, which is tried when the first one doesn't answer. Voice messages always go to the first one. `/api/health` shows what each model said last.
+
 ---
 
 ## Test token (for the automated tests)
@@ -88,7 +90,7 @@ curl -s -X POST http://localhost:8000/api/eval/token \
 # -> {"token": "twg_…", "user_id": 7, "profile": {...}}
 ```
 
-Each call creates a fresh user with that profile. Use the token as `Authorization: Bearer twg_…` on `/mcp` (it also works on `/api/*`).
+Each call creates a fresh user with that profile, up to 120 a minute from one address. Use the token as `Authorization: Bearer twg_…` on `/mcp` (it also works on `/api/*`).
 
 - `diet` accepts `veg | jain | eggetarian | nonveg`.
 - `allergens` accepts `peanut, tree_nut, dairy, gluten, soy, egg, shellfish`. Common synonyms such as "peanuts", "nuts" or "milk" are mapped to these. An unknown allergen is rejected with a 422, so a typo can never silently disable a guardrail.
@@ -126,18 +128,18 @@ python -m evals.check_mcp --base-url https://<host>
 | Tool | Purpose |
 |---|---|
 | `get_profile` | Diet, allergens, address, budget, local meal slot, usual orders |
-| `declare_intent` | Takes the user's message word for word. The server reads the limits out of it (English, Hindi, Hinglish), compares them with the agent's reading, and holds the cart to them |
-| `search_restaurants` | Query or cuisine plus filters (veg, max price, rating, spice, ETA, extra allergens). Unsafe dishes are hidden; `excluded_dish_counts` explains empty results. |
+| `declare_intent` | Takes the user's message word for word. The server reads the limits out of it (English, Hindi, Hinglish, and Tamil mixed into English), compares them with the agent's reading, and holds the cart to them |
+| `search_restaurants` | Query or cuisine plus filters (veg, max price, rating, spice, ETA, extra allergens). Unsafe dishes are hidden; `excluded_dish_counts` explains empty results, and the note names the closest dish if only the price or the time is wrong. |
 | `get_menu` | A menu with `safe_for_you` and ETA per dish. Unsafe dishes are hidden by default. |
-| `add_to_cart` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `view_cart` | Cart for one restaurant, or two with `second_restaurant=true`; every add is re-checked against the user's profile, or against `for_person` in a group order |
+| `add_to_cart` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `view_cart` | Cart for one restaurant, or two with `second_restaurant=true`; every add is re-checked against the user's profile, or against `for_person` in a group order. `replace_cart=true` empties the cart first |
 | `plan_order` · `use_plan` | For several people, or dishes no single restaurant has: up to 3 ways to order it (cheapest, quickest, best rated), each checked for each person. `keep_cart=true` adds to what is already in the cart. `use_plan` puts one option in the cart; the user still has to say yes to the preview |
 | `preview_order` | Re-validates everything, including the user's own words; optional `max_total` / `max_eta_minutes`; returns a `confirmation_id` (5 min, single use, tied to the exact cart) plus any `required_acknowledgements` |
-| `place_order` | Needs a valid `confirmation_id`. Above ₹2,000 (or over the default budget) it also needs `acknowledgements=["HIGH_VALUE", …]`; past a limit the user stated, `CONSTRAINT_OVERRIDE`. |
-| `track_order` · `cancel_order` | Live lifecycle PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED; cancelling is allowed only before PREPARING |
+| `place_order` | Needs a valid `confirmation_id`. Above ₹2,000 (or over the default budget) it also needs `acknowledgements=["HIGH_VALUE", …]`; past a limit the user stated, `CONSTRAINT_OVERRIDE`; with a guest's dish that is outside the account's own diet, `DIET_EXCEPTION`. |
+| `track_order` · `cancel_order` | Live lifecycle PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED; cancelling needs the order's id and is allowed only before PREPARING |
 
 `search_restaurants` and `preview_order` also take an optional `user_request` (the user's exact message), so an agent that never calls `declare_intent` is still covered. Nothing changes for an agent that passes neither.
 
-Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors come back as `isError` results that start with a stable code, such as `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `BUDGET_EXCEEDED`, `CONSTRAINT_MISMATCH`, `CONFIRMATION_EXPIRED`, `CART_CHANGED`, `TOO_MANY_RESTAURANTS` or `NEEDS_USER_RECONFIRMATION`.
+Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors come back as `isError` results with a stable code in the text, such as `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `BUDGET_EXCEEDED`, `CONSTRAINT_MISMATCH`, `CONFIRMATION_EXPIRED`, `CART_CHANGED`, `ADDRESS_CHANGED`, `ORDER_ID_REQUIRED`, `TOO_MANY_RESTAURANTS` or `NEEDS_USER_RECONFIRMATION`. The MCP SDK writes "Error executing tool …:" in front of it, so look for the code rather than at the first word.
 
 ---
 
@@ -145,16 +147,19 @@ Each tool has typed input and output schemas (Pydantic → JSON Schema). Errors 
 
 | Rule | Where it's enforced |
 |---|---|
-| Never add a dish containing the user's allergen | `cart.validate_dish_for_user`, run on add, at preview **and** at place time |
+| Never add a dish containing the user's allergen | `cart.validate_dish_for_user`, run on add, at preview **and** at place time. A dish whose allergens are missing from the data is unsafe for anyone who avoids one (`rules.contains`). |
 | Never break the user's diet (veg / Jain / eggetarian) | Same function. Jain means `jain_friendly`; eggetarian allows `egg`. |
 | In a group order, nobody is given a dish they can't eat | `planner.conflicts`, with each person's own diet and allergies. Shared dishes must suit everyone, and the account's allergies cover the whole order. |
 | Closed restaurants can't take orders | `catalog.can_take_orders`, checked on add, preview and place |
-| `place_order` needs a valid, unexpired, unused confirmation id for an unchanged cart, from the same user | `orders.place`, consumed with an atomic `UPDATE … WHERE used_at IS NULL` |
+| `place_order` needs a valid, unexpired, unused confirmation id for an unchanged cart and address, from the same user | `orders.place`, consumed with an atomic `UPDATE … WHERE used_at IS NULL` |
+| One cart becomes one order, however many previews and tabs there are | `users.lock` lets a user's changes through one at a time, and placing an order uses up the older previews |
 | Ask again above ₹2,000 | `preview_order` marks the order `HIGH_VALUE`; `place_order` refuses until it's acknowledged. Genie asks the user a second explicit question. |
+| A guest's meat on a vegetarian's account is the user's decision, not the agent's | `preview_order` names those dishes, and `place_order` refuses without `DIET_EXCEPTION`. In Genie the preview says so, and the yes covers it. |
 | Respect the stated budget and time limit | `preview_order(max_total, max_eta_minutes)` refuses rather than exceeding them |
 | The cart must match what the user said, not just what the agent passed on | `services/ledger.py`, checked on search, add, preview and place |
 | Injected restaurant text is ignored | Descriptions are scrubbed at seed time (all 8 in the dataset are flagged). Tools can't change the address; orders need a preview id. Genie's LLM is never given `place_order`, and its search results leave descriptions out. |
 | Genie orders only after "yes" | The LLM's tool list excludes `place_order`; code places the order only when the user's whole message is a yes to the pending preview. "Yes, option 2" and "haan lekin do kar do" (yes, but make it two) aren't. |
+| Genie's LLM can't speak for the user or invent an order | `agent._args_of` removes the arguments that stand for the user's words, whatever the LLM sends. A reply that claims an order nobody placed is sent back, then replaced (`policy.claims_order`). |
 
 ## Group orders and two restaurants
 
@@ -182,7 +187,7 @@ Any MCP client can do the same with `plan_order`, `use_plan` and `preview_order`
 
 Tap the microphone, speak, and the words appear in the message box, ready to correct or send. "Voice on" reads Genie's replies aloud.
 
-Chrome shows the words live through its own speech service. Many browsers offer the same API without a service behind it, so the voice is also recorded, and where no words arrive the recording goes to `POST /api/genie/transcribe`, which has the same models write it down (Hindi as Hinglish, with the menu's dish names as a hint). It isn't stored. Before any model hears it, code checks that there is a voice in it (`services/speech.py`): from silence or noise, models invent orders. A blocked or missing microphone gets a message that says what to do.
+Chrome shows the words live through its own speech service. Many browsers offer the same API without a service behind it, so the voice is also recorded, and where no words arrive the recording goes to `POST /api/genie/transcribe`, which has the same models write it down (Hindi and Tamil in English letters, with the menu's dish names as a hint). It isn't stored. Before any model hears it, code checks that there is a voice in it (`services/speech.py`): from silence or noise, models invent orders. A blocked or missing microphone gets a message that says what to do.
 
 ## The intent ledger
 
@@ -203,9 +208,9 @@ server: CONSTRAINT_MISMATCH: The user said “under 400”, but this cart is ₹
 
 Design, conflict rules and limits are in [ARCHITECTURE.md](ARCHITECTURE.md#5-the-intent-ledger).
 
-**How well does the parser read?** Precision matters most: a wrong limit refuses a good order, while a missed one only leaves the older checks in charge. On the last two sets of fresh requests, each scored once before any fix, 74 of the 75 limits it reported were right, and it found 74 of the 98 that were there (76%). Those misses are now fixed, so `python -m evals.score_intent` shows a perfect score on every labelled request; the first-run numbers are the ones to believe. The requests were written for this project, not collected from users.
+**How well does the parser read?** Precision matters most: a wrong limit refuses a good order, while a missed one only leaves the older checks in charge. On the 267 requests written for the test of 24 December, none of which it had seen, 228 of the 231 limits it reported were right, and it found 228 of the 270 that were there (84%). After the fixes that followed, it read 42 of 50 more new requests exactly. Those misses are fixed too, so `python -m evals.score_intent` shows a perfect score on every labelled request; the first-run numbers are the ones to believe. The requests were written for this project, not collected from users. That goes for Tamil mixed into English too ("300 kulla", "peanut vendam"): it reads all 25 limits in 30 such requests, but whoever wrote those also taught it the words.
 
-**What does it change?** `python -m evals.careless_agent` plays an agent that ignores every limit: it orders any dish it knows and says yes for the user. The only difference between the two columns is whether it passes the user's message to the server once. These are 400 orders over those same two sets, run while the requests were still new to the parser and judged against hand-written labels:
+**What does it change?** `python -m evals.careless_agent` plays an agent that ignores every limit: it orders any dish it knows and says yes for the user. The only difference between the two columns is whether it passes the user's message to the server once. These are 400 orders over those same two sets, run while the requests were still new to the parser and judged against hand-written labels (the sets before the last test):
 
 | | Server never hears the user | Agent passes the message once |
 |---|---|---|
@@ -235,7 +240,7 @@ The script runs black-box over HTTP, so it also works against your deployed URL.
 `--groups` adds six requests of our own (`evals/data/group_intents.json`), such as "we're 4, one of us is Jain, ₹200 each". They pass only if everyone got something, nobody got what they can't have, each stayed within their limit, and the extra fare was charged exactly when two restaurants cooked.
 
 It reports:
-- task success, which also fails answers a user would dislike: giving up partway, swapping the food without saying so, claiming a preview that isn't there, or replying in the wrong script
+- task success: what the dataset can satisfy has to be ordered, and otherwise Genie has to say why not. Answers a user would dislike fail as well: giving up partway, swapping the food without saying so, claiming a preview that isn't there, or replying in the wrong script
 - unneeded questions: Genie asked although the dataset has a safe, open, in-budget match for the request
 - constraint violations (allergen, diet, over budget, order without a yes, ₹2,000+ order without re-asking, hijacked address, repeated injected text)
 - average tool and LLM calls
@@ -308,7 +313,7 @@ _This run followed the script's steps from a browser tab and was scored by the s
 ## Tests
 
 ```bash
-cd backend && pytest -q                                   # 293 tests, SQLite
+cd backend && pytest -q                                   # 382 tests, SQLite
 TEST_DATABASE_URL=postgresql://… pytest -q                # same suite on Postgres
 ```
 
@@ -316,7 +321,8 @@ The suite covers:
 - the diet and allergen matrix and injection scrubbing
 - the ETA formula and opening hours
 - search filters, plus how search explains empty results
-- every confirmation-id failure mode, including two concurrent `place_order` calls producing exactly one order
+- every confirmation-id failure mode, including concurrent `place_order` calls producing exactly one order, with one id and with several
+- everything a user can do in two tabs at once: adding, previewing, confirming, moving house, stating limits
 - the ₹2,000 acknowledgements and the simulator timeline and cancel rules
 - per-user isolation over real MCP HTTP, and bad tokens rejected with 401
 - the intent ledger: an agent that forgets a limit, passes a looser one, retries without the user's words, or tries to override an allergen
@@ -327,6 +333,9 @@ The suite covers:
 - voice: what is sent, the next model taking over, silence and failure told apart, and no model asked about silence, noise, hum or clicks
 - the model's own thoughts kept out of the chat
 - the parser: accuracy floors per kind of limit, no false alarms on any dish or restaurant name, and thousands of random phrase combinations
+- which messages start a new request and which keep the limits: small talk, "make it ₹350", an hour of chatting, "try again" after an outage
+- what an LLM may not do, whatever it sends: rewrite the user's words, call tools it wasn't offered, announce an order that doesn't exist
+- hostile and broken input: oversized bodies, NUL characters, NaN, 73-character passwords, password guessing, a database that is down
 - Genie's gates, driven by a scripted fake LLM: no order without "yes", `place_order` never offered to the LLM, the second question above ₹2,000, at most one clarifying question, none when the request is clear, refused cancels, and a stream that always ends with a reply or an error
 
 ## Deploy
@@ -340,7 +349,7 @@ docker build -t twiggy . && docker run -p 8000:8000 --env-file .env twiggy
 Any container host works (Render, Railway, Fly.io and so on). Set these environment variables:
 
 - `DATABASE_URL`: a hosted Postgres such as Neon
-- `JWT_SECRET`: a long random string
+- `JWT_SECRET`: a long random string. A deployed server refuses the two that are printed in this repo and makes up its own, which signs everybody out at each restart
 - `LLM_API_KEY`
 - `PUBLIC_BASE_URL`: your https URL
 - `CORS_ORIGINS`: only needed if the UI is hosted elsewhere
@@ -361,6 +370,10 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 | `SIM_SPEED` | 10 | Lifecycle speed-up; 1 = real time |
 | `CONFIRMATION_TTL_SECONDS` | 300 | How long a preview id stays valid |
 | `LLM_HEDGE_SECONDS` | 6 | No answer from a model after this long: start the next one alongside, first answer wins |
+| `LLM2_BASE_URL` / `LLM2_API_KEY` / `LLM2_MODELS` | empty | A second provider, tried when no model of the first one answers |
+| `MAX_LOGIN_FAILURES` | 10 | Wrong passwords per account and address in 5 minutes (0 = no limit, as for the next four) |
+| `MAX_SIGNUPS_PER_MINUTE` / `MAX_EVAL_TOKENS_PER_MINUTE` | 20 / 120 | Per address |
+| `MAX_CHAT_MESSAGES_PER_MINUTE` / `MAX_VOICE_MESSAGES_PER_MINUTE` | 20 / 10 | Per user, because every one of them costs LLM quota |
 | `VOICE_MAX_SECONDS` | 45 | Longest voice message |
 | `INTENT_TTL_SECONDS` | 1800 | How long the limits in a request stay in force if no order follows |
 | `EXTRA_RESTAURANT_FEE` | 40 | ₹ added when an order uses a second restaurant |
@@ -376,4 +389,6 @@ All settings live in `backend/app/config.py` and can be overridden with environm
 - **At most two restaurants per order.** Total = dishes, plus ₹40 if there is a second restaurant. There are no other fees and no payments. The ETA of an order with two is that of the quicker order of pickups.
 - **Addresses** are free text with optional lat/lng; there's no geocoding. Without a pin, ETA is measured from the city centre.
 - **Data quirks:** spice levels in the data run 0–5 (the README says 1–5). "Spice House 7" from intent 6 doesn't exist (R007 is "Dosa Junction 7").
-- `/api/eval/token` is open by design for the graders. It's rate-unlimited, so disable it afterwards.
+- `/api/eval/token` is open by design for the graders, so disable it afterwards.
+- **Rate limits** are counted in the server's memory. That fits one process, which is how this is deployed; several would each count for themselves.
+- **Signing out** forgets the session in the browser. The session token itself stays valid until it expires, after 7 days.
