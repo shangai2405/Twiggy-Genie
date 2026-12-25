@@ -6,7 +6,7 @@ import Chat, { type ChatItem } from "./components/Chat";
 import { stripMarkdown } from "./components/Markdown";
 import ProfileDrawer from "./components/ProfileDrawer";
 import { VegMark } from "./food";
-import { speak } from "./voice";
+import { hush, speak } from "./voice";
 
 const FINAL = ["DELIVERED", "CANCELLED"];
 const DIET: Record<string, string> = { veg: "Vegetarian", jain: "Jain", eggetarian: "Eggetarian", nonveg: "Eats everything" };
@@ -29,6 +29,7 @@ function news(before: Order, now: Order): string | undefined {
   if (moved?.status === "PICKED_UP") return `🛵 Picked up from ${moved.name}, next stop ${other?.name}`;
 }
 // e.g. the server restarted for a deploy while Genie was answering
+const LOGGED_OUT = "You've been logged out because you were away for a while. Please log in again.";
 const CUT_OFF = "The connection dropped before Genie finished, so please send that again. If you were confirming an order, check first whether it shows as placed.";
 
 export default function App() {
@@ -44,6 +45,7 @@ export default function App() {
   const [showProfile, setShowProfile] = useState(false);
   const [petals, setPetals] = useState(0);         // marigold petals when an order is placed
   const [sheet, setSheet] = useState(false);       // on a phone the order opens as a sheet over the chat
+  const [goodbye, setGoodbye] = useState("");      // why the login screen is showing
   const conversationId = useRef<string | null>(null);
   const known = useRef<Record<string, Order>>({});            // each order as last heard, to tell what is news
 
@@ -67,16 +69,20 @@ export default function App() {
       const [p, c, conv, orders] = await Promise.all([
         api<Profile>("/api/me/profile"),
         api<Cart>("/api/cart"),
-        api<{ conversation_id: string | null; messages: { role: string; text: string; ui: any }[] }>("/api/genie/conversations/latest"),
+        api<{ conversation_id: string | null; messages: { role: string; text: string; ui: { quick_replies?: string[]; preview?: Preview } }[] }>("/api/genie/conversations/latest"),
         api<{ orders: Order[] }>("/api/orders"),
       ]);
       setProfile(p);
       setCart(c);
       conversationId.current = conv.conversation_id;
-      setItems(conv.messages.map((m) => (m.role === "user" ? { kind: "user", text: m.text } : { kind: "assistant", text: m.text })));
+      const last = conv.messages.length - 1, open: Preview | undefined = conv.messages[last]?.ui.preview;
+      setItems(conv.messages.map((m, i) => (m.role === "user" ? { kind: "user", text: m.text }
+        : { kind: "assistant", text: m.text, quick: i === last ? m.ui.quick_replies : undefined })));      // a waiting preview still has its buttons
+      if (open && !c.is_empty && Date.parse(open.expires_at) > Date.now()) setPreview(open);
       catchUp(orders.orders);
-    } catch {
+    } catch (e) {
       setProfile(null);   // api() already forgets the token on a 401; anything else may work after a refresh
+      if (e instanceof ApiError && e.status === 401) setGoodbye(LOGGED_OUT);
     } finally {
       setLoading(false);
     }
@@ -164,6 +170,7 @@ export default function App() {
       });
       if (!finished) throw new TypeError("stream ended early");
     } catch (err: any) {
+      if (err instanceof ApiError && err.status === 401) return leave(LOGGED_OUT);      // nothing works here any more
       push({ kind: "error", text: err instanceof ApiError ? err.message : CUT_OFF });
       if (!(err instanceof ApiError)) refresh();   // a cut-off "yes" may still have placed the order
     } finally {
@@ -179,8 +186,9 @@ export default function App() {
       setCart(c);
       if (c.is_empty) setPreview(null);
       catchUp(o.orders);
-    } catch {
-      /* still offline: the message above says what to do */
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) leave(LOGGED_OUT);
+      /* otherwise still offline: the message above says what to do */
     }
   }
 
@@ -188,11 +196,14 @@ export default function App() {
     try {
       heard(await api<Order>(`/api/orders/${id}/cancel`, { method: "POST", body: JSON.stringify({ reason: "Cancelled from app" }) }));
     } catch (e: any) {
+      if (e instanceof ApiError && e.status === 401) return leave(LOGGED_OUT);
       push({ kind: "error", text: e.message });
     }
   }
 
-  function logout() {
+  function leave(why = "") {
+    setGoodbye(why);
+    hush();
     setShowProfile(false);
     setSheet(false);
     setToken(null);
@@ -212,12 +223,12 @@ export default function App() {
     : waiting ? { emoji: "🛵", text: `Arriving in about ${soonest} min`, go: "Track it" } : null;
 
   if (loading) return <div className="loading"><span className="spinner" /></div>;
-  if (!profile) return <AuthScreen onAuthed={() => { setLoading(true); bootstrap(); }} />;
+  if (!profile) return <AuthScreen notice={goodbye} onAuthed={() => { setGoodbye(""); setLoading(true); bootstrap(); }} />;
 
   return (
     <div className="app">
       <header className="top">
-        <div className="brand"><span className="lamp" aria-hidden="true">🧞</span>Twiggy Genie</div>
+        <h1 className="brand"><span className="lamp" aria-hidden="true">🧞</span>Twiggy Genie</h1>
         <button className="prof-chip" onClick={() => setShowProfile(true)} title="Edit profile">
           <VegMark type={profile.diet === "jain" ? "veg" : profile.diet === "eggetarian" ? "egg" : profile.diet} />
           <span className="narrow">{SHORT[profile.diet] ?? profile.diet}</span>
@@ -225,10 +236,11 @@ export default function App() {
           <span className="extra">in {profile.city}, usually up to ₹{profile.default_budget}</span>
         </button>
         <div className="top-actions">
-          <button className={"on-dark " + (speakOn ? "on" : "")} aria-pressed={speakOn} aria-label="Read replies aloud" title="Read replies aloud" onClick={() => setSpeakOn(!speakOn)}>
+          <button className={"on-dark " + (speakOn ? "on" : "")} aria-pressed={speakOn} aria-label={speakOn ? "Voice on" : "Voice off"} title="Read replies aloud"
+            onClick={() => { if (speakOn) hush(); setSpeakOn(!speakOn); }}>
             <span aria-hidden="true">{speakOn ? "🔊" : "🔇"}</span> <span className="wide">{speakOn ? "Voice on" : "Voice off"}</span>
           </button>
-          <button className="on-dark wide" onClick={logout}>Log out</button>
+          <button className="on-dark wide" onClick={() => leave()}>Log out</button>
         </div>
       </header>
       <div className="awning" aria-hidden="true"><i /></div>
@@ -243,7 +255,7 @@ export default function App() {
         <CartPanel cart={cart} unchecked={unchecked} preview={preview} orders={orders} busy={busy} open={sheet} onClose={() => setSheet(false)}
           onConfirm={() => { setSheet(false); send("Yes, place it"); }} onChange={() => { setSheet(false); send("I want to change something"); }} onCancelOrder={cancelOrder} />
       </div>
-      {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} onLogout={logout} />}
+      {showProfile && <ProfileDrawer profile={profile} onClose={() => setShowProfile(false)} onSaved={(p) => setProfile(p)} onLogout={() => leave()} />}
     </div>
   );
 }

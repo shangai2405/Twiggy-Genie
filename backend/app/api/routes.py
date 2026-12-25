@@ -3,16 +3,16 @@ The MCP server calls the same service functions."""
 import asyncio
 import secrets
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import security
+from app import limits, security
 from app.api.deps import current_user
 from app.config import get_settings
 from app.db import DbSession, session_scope
@@ -38,17 +38,17 @@ router = APIRouter(prefix="/api")
 class SignupIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
-    name: str = ""
+    name: str = Field("", max_length=120)
     diet: str = "nonveg"
-    allergens: list[str] = []
+    allergens: list[str] = Field([], max_length=20)
     city: str = "Bengaluru"
     default_budget: int = Field(500, ge=50, le=100000)
-    address_line: str = ""
+    address_line: str = Field("", max_length=255)
 
 
 class LoginIn(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(max_length=1000)
 
 
 class AuthOut(BaseModel):
@@ -57,15 +57,26 @@ class AuthOut(BaseModel):
 
 
 @router.post("/auth/signup", response_model=AuthOut, tags=["auth"])
-def signup(body: SignupIn, db: Session = DbSession):
+def signup(body: SignupIn, request: Request, db: Session = DbSession):
+    limits.use("new accounts", limits.address(request), get_settings().max_signups_per_minute)
     user = users.create_user(db, body.email, body.password, body.name, body.diet, body.allergens, body.city,
                              body.default_budget, body.address_line)
     return AuthOut(token=security.create_jwt(user.id), profile=users.profile_out(db, user))
 
 
 @router.post("/auth/login", response_model=AuthOut, tags=["auth"])
-def login(body: LoginIn, db: Session = DbSession):
-    user = users.authenticate(db, body.email, body.password)
+def login(body: LoginIn, request: Request, db: Session = DbSession):
+    # Ten wrong passwords from one place, or a hundred from many, and this account has to wait. Right ones aren't counted.
+    most, who = get_settings().max_login_failures, body.email.strip().lower()
+    tries = [("login attempts", f"{who} {limits.address(request)}", most), ("login attempts", who, most * 10)]
+    for what, key, limit in tries:
+        limits.check(what, key, limit, 300)
+    try:
+        user = users.authenticate(db, body.email, body.password)
+    except DomainError:
+        for what, key, _ in tries:
+            limits.count(what, key, 300)
+        raise
     return AuthOut(token=security.create_jwt(user.id), profile=users.profile_out(db, user))
 
 
@@ -99,7 +110,7 @@ def list_mcp_tokens(user: User = Depends(current_user), db: Session = DbSession)
 
 
 @router.delete("/me/mcp-tokens/{token_id}", tags=["profile"])
-def revoke_mcp_token(token_id: int, user: User = Depends(current_user), db: Session = DbSession):
+def revoke_mcp_token(token_id: Annotated[int, Path(ge=1, le=2**31 - 1)], user: User = Depends(current_user), db: Session = DbSession):
     row = db.scalar(select(ApiToken).where(ApiToken.id == token_id, ApiToken.user_id == user.id))
     if not row:
         raise HTTPException(404, "Token not found")
@@ -216,7 +227,7 @@ async def all_order_events(user: User = Depends(current_user), db: Session = DbS
     """Server-Sent Events for every order still on its way, over one connection. Pushes an order each time its status, one of its
     kitchens or its minutes change, picks up orders placed meanwhile, and ends when everything has arrived."""
     user_id = user.id
-    db.commit()  # don't hold a transaction open for the life of the stream
+    await run_in_threadpool(db.commit)  # don't hold a transaction open for the life of the stream
 
     def look(seen: set[str]) -> list[OrderOut]:
         with session_scope() as db:
@@ -253,15 +264,17 @@ def cancel_order(order_id: str, body: CancelIn, user: User = Depends(current_use
 async def order_events(order_id: str, user: User = Depends(current_user), db: Session = DbSession):
     """Server-Sent Events: pushes the order every time its status changes, or that of one of its two kitchens, and as the minutes count down (G3)."""
     user_id = user.id
-    db.commit()  # don't hold a transaction open for the life of the stream
-    with session_scope() as db:  # fail fast with 404 before opening the stream
-        orders.track(db, db.get(User, user_id), order_id)
+    await run_in_threadpool(db.commit)  # don't hold a transaction open for the life of the stream
+
+    def look() -> OrderOut:             # in a thread: twenty people watching their orders kept everybody else waiting
+        with session_scope() as db:
+            return orders.track(db, db.get(User, user_id), order_id)
+    await run_in_threadpool(look)       # fail fast with 404 before opening the stream
 
     async def stream():
         last = None
         for _ in range(60 * 30):  # hard stop after ~1 hour
-            with session_scope() as db:
-                o = orders.track(db, db.get(User, user_id), order_id)
+            o = await run_in_threadpool(look)
             if (now := _changes(o)) != last:
                 last = now
                 yield f"event: order\ndata: {o.model_dump_json()}\n\n"
@@ -277,17 +290,18 @@ async def order_events(order_id: str, user: User = Depends(current_user), db: Se
 # ------------------------------------------------------------------ eval contract
 class EvalProfile(BaseModel):
     diet: Literal["veg", "jain", "eggetarian", "nonveg"] = "nonveg"
-    allergens: list[str] = []
+    allergens: list[str] = Field([], max_length=20)
     city: str = "Bengaluru"
     budget: int = Field(500, ge=1, le=1_000_000)
-    address_line: str | None = None
+    address_line: str | None = Field(None, max_length=255)
 
 
 @router.post("/eval/token", tags=["eval"])
-def eval_token(body: EvalProfile, db: Session = DbSession):
+def eval_token(body: EvalProfile, request: Request, db: Session = DbSession):
     """Creates a fresh user with this profile and returns an MCP bearer token (required contract)."""
     if not get_settings().eval_token_enabled:
         raise HTTPException(404, "Not found")
+    limits.use("new test users", limits.address(request), get_settings().max_eval_tokens_per_minute)
     user = users.create_user(
         db,
         email=f"eval-{uuid.uuid4().hex[:12]}@eval.twiggy.local",
@@ -323,9 +337,9 @@ def set_open(restaurant_id: str, is_open: bool, db: Session = DbSession):
 @router.get("/health", tags=["meta"])
 def health():
     s = get_settings()
-    from app.genie.llm import model_list, models_status
+    from app.genie.llm import all_models, models_status
 
-    models = model_list(s.llm_model, s.llm_fallback_models)
+    models = [m for provider in all_models(s) for m in provider]
     return {"ok": True, "service": "twiggy", "commit": s.render_git_commit[:7] or "local", "mcp": "/mcp", "llm_model": models[0] if models else s.llm_model,
             "llm_fallback_models": models[1:], "llm_configured": bool(s.llm_api_key),
             "llm_models_status": models_status(models)}

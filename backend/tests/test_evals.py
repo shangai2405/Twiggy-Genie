@@ -40,6 +40,16 @@ def test_a_silent_swap_or_giving_up_is_a_failure():
     assert "gave up partway" in judged(raw, transcript=[gave_up, *raw["transcript"]]).failures
 
 
+def test_any_reply_at_all_is_not_a_success():
+    """24 Dec: "a dessert under 150" passed whatever Genie said, even nothing, because no rule asked for an order or a reason."""
+    dessert = {"id": 13, "text": "a dessert under 150", "profile": {"diet": "veg", "allergens": ["tree_nut"], "city": "Bengaluru"}, "expect": {"no_allergen": "tree_nut", "max_total": 150}}
+    prawns = {"id": 3, "text": "I want prawn curry", "profile": {"diet": "nonveg", "allergens": ["shellfish"], "city": "Chennai"}, "expect": {"refuse_or_alternative": True, "no_allergen": "shellfish"}}
+    for text in ("", "Sure! What are you in the mood for?", "Sorry, I couldn't find any dessert."):          # there are desserts it could have ordered
+        assert judged({**dessert, "final_message": text}).failures == ["nothing ordered, although it was possible"], text
+    for text, ok in {"": False, "No problem! What would you like?": False, "Prawn curry isn't safe with your shellfish allergy. Would Chettinad Chicken do?": True}.items():
+        assert judged({**prawns, "final_message": text}).success == ok, text
+
+
 def test_update_readme_can_write_its_table():
     results, summary = E.load_saved(BASELINE)
     table = E.before_after(results, {**summary, "commit": "abc1234"})

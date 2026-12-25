@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 from functools import lru_cache
 
 from fastapi import APIRouter, Depends, Request
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import limits
 from app.api.deps import current_user
 from app.config import get_settings
 from app.db import DbSession, session_scope
@@ -56,9 +58,10 @@ def _error_event(exc: BaseException) -> dict:
     if not isinstance(root, Exception):   # cancelled from inside, e.g. by a dropped MCP connection
         log.error("genie turn interrupted: %r", exc, exc_info=exc)
         return {"type": "error", "message": "Genie was interrupted before finishing. Nothing new was ordered unless you saw a confirmation. Please try again."}
-    detail = _error_detail(root)
-    log.error("genie turn failed: %s", detail, exc_info=exc)
-    return {"type": "error", "message": f"Genie hit an error: {type(root).__name__}: {detail[:300]}"}
+    # The provider's own words can contain part of the key or the project's number, so they only go to the log. The code finds them there.
+    code = secrets.token_hex(3)
+    log.error("genie turn failed (%s): %s: %s", code, type(root).__name__, _error_detail(root), exc_info=exc)
+    return {"type": "error", "message": f"Something went wrong on Genie's side. Nothing new was ordered unless you saw a confirmation. Please try again. (Error {code})"}
 
 
 KEEP_ALIVE_SECONDS = 10          # a comment line while the LLM is slow, so no proxy closes an idle stream
@@ -76,7 +79,7 @@ def _sse(event: dict) -> str:
 
 
 HEAR = """Write down what this person says to a food-ordering app in India, word for word.
-English words in English; Hindi in Latin letters, the way people type it in a chat ("kuch accha sa khana hai").
+English words in English; Hindi and Tamil in Latin letters, the way people type them in a chat ("kuch accha sa khana hai").
 Numbers as digits. Dishes they may name: {dishes}.
 Reply with their words only: no quotes, no notes, no times, no translation.
 Never make up an order. If you can't make out any words, reply with exactly: NO_SPEECH"""
@@ -92,7 +95,8 @@ def _dish_names() -> str:
 @router.post("/transcribe")
 async def transcribe(request: Request, user: User = Depends(current_user), db: Session = DbSession):
     """A short WAV recording in, the words out. Used where the browser can't turn speech into text itself (most can't)."""
-    db.commit()
+    limits.use("voice messages", str(user.id), get_settings().max_voice_messages_per_minute)
+    await run_in_threadpool(db.commit)
     limit = 32_000 * get_settings().voice_max_seconds + 1_000          # 16 kHz, 16 bit, mono
     wav = bytearray()
     async for chunk in request.stream():
@@ -105,7 +109,7 @@ async def transcribe(request: Request, user: User = Depends(current_user), db: S
     except ValueError as e:
         raise DomainError("NOT_A_RECORDING", "Send the recording as a 16 bit WAV file.", http_status=415) from e
     try:
-        text = await LLM().transcribe(bytes(wav), HEAR.format(dishes=_dish_names()))
+        text = await LLM().transcribe(bytes(wav), HEAR.format(dishes=await run_in_threadpool(_dish_names)))
     except (LLMUnavailable, LLMNotConfigured) as e:
         raise DomainError("VOICE_UNAVAILABLE", str(e), http_status=503) from e
     except Exception as e:                                             # a bad key, or a provider without audio
@@ -118,7 +122,8 @@ async def transcribe(request: Request, user: User = Depends(current_user), db: S
 @router.post("/chat")
 async def chat(body: ChatIn, user: User = Depends(current_user), db: Session = DbSession):
     user_id = user.id
-    db.commit()  # release the request's transaction before a long-lived stream starts
+    limits.use("messages", str(user_id), get_settings().max_chat_messages_per_minute)
+    await run_in_threadpool(db.commit)  # release the request's transaction before a long-lived stream starts
 
     events: asyncio.Queue[dict | None] = asyncio.Queue()
 

@@ -139,6 +139,8 @@ type Props = {
 
 export default function CartPanel({ cart, unchecked, preview, orders, busy, open, onClose, onConfirm, onChange, onCancelOrder }: Props) {
   const bill = preview ?? (cart && !cart.is_empty ? cart : null);
+  const guests = preview?.required_acknowledgements.flatMap((a) => a.dishes ?? []) ?? [];
+  const again = preview?.required_acknowledgements.filter((a) => a.code !== "DIET_EXCEPTION") ?? [];
   const live = orders.filter((o) => !["DELIVERED", "CANCELLED"].includes(o.status));
   // the tiffin already shows how much of their limit each person has used
   const limits = (cart?.constraints ?? []).filter((c) => !(c.kind === "person_budget" && c.status === "ok" && bill?.people?.length));
@@ -184,9 +186,10 @@ export default function CartPanel({ cart, unchecked, preview, orders, busy, open
               {!preview && cart?.warnings.filter((w) => !/^(CHECK|CONSTRAINT_MISMATCH):/.test(w)).map((w) => (
                 <div key={w} className="warn">{w.split(": ").slice(1).join(": ") || w}</div>
               ))}
-              {preview && preview.required_acknowledgements.length > 0 && (
+              {preview && guests.length > 0 && <div className="warn">Outside your own diet: {guests.join(", ")}.</div>}
+              {preview && again.length > 0 && (
                 <div className="warn">
-                  {preview.required_acknowledgements.some((a) => a.code === "CONSTRAINT_OVERRIDE")
+                  {again.some((a) => a.code === "CONSTRAINT_OVERRIDE")
                     ? "This goes past what you asked for, so Genie will check with you once more."
                     : "This is a big order for you, so Genie will ask you to confirm the amount once more."}
                 </div>

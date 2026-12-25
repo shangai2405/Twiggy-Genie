@@ -12,7 +12,8 @@ only means the older checks apply as before.
 So it is built for precision, not recall: a wrong limit would refuse a good order.
 An amount counts as a limit only next to a limit word ("under", "max", "ke andar",
 "tak"), a time only with a unit, and an ingredient only next to a negation or an
-allergy word. Understands English, Hinglish and the common Devanagari forms.
+allergy word. Understands English, Hinglish and the common Devanagari forms, and the
+usual ways to mix Tamil into English ("300 kulla", "peanut vendam", "30 minutes la").
 """
 import re
 from dataclasses import asdict, dataclass, field
@@ -44,7 +45,8 @@ class ParsedIntent:
     wants_meat: bool = False                                   # names a meat dish, so a "veg" remark isn't about everyone
     food_words: list[str] = field(default_factory=list)        # what is left: dish, restaurant and cuisine words
     hints: list[str] = field(default_factory=list)             # "light", "quick": not a limit, but enough to pick by
-    is_followup: bool = False                                  # an edit or an answer, not a new request
+    is_followup: bool = False                                  # an edit or an answer: there is nothing here to search for by itself
+    starts_anew: bool = False                                  # orders a food or a meal, so the last request's budget and time are over
 
     def get(self, kind: str) -> list[Constraint]:
         return [c for c in self.constraints if c.kind == kind]
@@ -74,7 +76,7 @@ _CANON = {
     # people and preferences
     **dict.fromkeys(["i'm", "im", "i’m"], "iam"), **dict.fromkeys(["we're", "we’re"], "weare"), **dict.fromkeys(["i've", "we've"], "ive"),
     **dict.fromkeys(["allergic", "allergy", "allergies", "alergic", "alergy", "anaphylactic", "anaphylaxis", "एलर्जी"], "allergic"),
-    **dict.fromkeys(["intolerant", "intolerance", "sensitive", "sensitivity"], "intolerant"),
+    **dict.fromkeys(["intolerant", "intolerance", "sensitive", "sensitivity", "intolerent", "intollerant", "intolerence"], "intolerant"),
     **dict.fromkeys(["vegetarian", "vegetarians", "vegitarian", "vegeterian", "vegatarian", "veggitarian", "shakahari", "शाकाहारी", "satvik", "saatvik"], "vegetarian"), "वेज": "veg",
     **dict.fromkeys(["eggetarian", "eggitarian", "eggtarian"], "eggetarian"), "जैन": "jain",
     **dict.fromkeys(["spicy", "teekha", "tikha", "teekhi", "tikhi", "mirchi", "mirch", "तीखा"], "spicy"),
@@ -82,33 +84,43 @@ _CANON = {
     **dict.fromkeys(["aur", "और", "&", "+", "plus"], "and"), **dict.fromkeys(["ya", "nor", "/"], "or"),
     "maximum": "max", "upto": "up to", "<": "under", "≤": "under",
     # common typos
+    **dict.fromkeys(["undr", "udner", "unnder"], "under"),
     **dict.fromkeys(["budjet", "buget", "bugdet"], "budget"), **dict.fromkeys(["glutten", "gluton"], "gluten"), "diary": "dairy",
     **dict.fromkeys(["penut", "penuts", "peanutes"], "peanut"), **dict.fromkeys(["panner", "paner", "panneer"], "paneer"),
+    **dict.fromkeys(["shelfish", "shellfsh", "shelfsh", "shell-fish"], "shellfish"), **dict.fromkeys(["cashewnut", "cashewnuts"], "cashew"),
+    # Tamil in English letters. It puts these words after the amount or the food, like Hindi: "300 ku kulla" is "300 ke andar".
+    **dict.fromkeys(["kulla", "kullae", "kulle", "kkulla", "ulla", "ullae", "ulle"], "andar"), **dict.fromkeys(["ku", "kku"], "ke"), "mela": "upar",
+    **dict.fromkeys(["rubai", "rubaai", "roobai", "rooba", "roova", "rubaikku", "rubaiku", "roobaikku", "roobaiku"], "rs"), "oru": "a", "arai": "half",
+    **dict.fromkeys(["vendam", "vendaam", "venda", "illama", "illaama", "illamal", "illaamal", "illa", "illai", "koodadhu", "koodathu", "kudadhu", "kudathu",
+                     "maaten", "maatten", "matten"], "nahi"),
+    **dict.fromkeys(["kammi", "kammiya"], "kam"), "saivam": "vegetarian", **dict.fromkeys(["kaaram", "kaarama"], "spicy"),
 }
 _ALLERGEN_WORDS: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(["peanut", "peanuts", "groundnut", "groundnuts", "mungfali", "moongfali", "mungphali", "moongphali",
-                     "mumfali", "singdana", "shengdana", "मूंगफली"], ("peanut",)),
+                     "mumfali", "singdana", "shengdana", "मूंगफली", "verkadalai", "verkkadalai", "nilakadalai", "nilakkadalai"], ("peanut",)),
     **dict.fromkeys(["almond", "almonds", "cashew", "cashews", "walnut", "walnuts", "pistachio", "pistachios", "hazelnut",
-                     "hazelnuts", "kaju", "badam", "akhrot", "pista", "काजू", "बादाम"], ("tree_nut",)),
+                     "hazelnuts", "kaju", "badam", "akhrot", "pista", "काजू", "बादाम", "mundhiri", "munthiri"], ("tree_nut",)),
     **dict.fromkeys(["nut", "nuts"], ("peanut", "tree_nut")),
-    **dict.fromkeys(["dairy", "milk", "lactose", "doodh", "dudh", "दूध"], ("dairy",)),
-    **dict.fromkeys(["gluten", "wheat", "maida", "gehu", "gehun", "मैदा", "गेहूं"], ("gluten",)),
+    **dict.fromkeys(["dairy", "milk", "lactose", "doodh", "dudh", "दूध", "paal"], ("dairy",)),
+    **dict.fromkeys(["gluten", "wheat", "maida", "gehu", "gehun", "मैदा", "गेहूं", "godhumai", "gothumai"], ("gluten",)),
     **dict.fromkeys(["soy", "soya", "soybean", "soybeans", "सोया"], ("soy",)),
-    **dict.fromkeys(["egg", "eggs", "anda", "ande", "andaa", "anday", "अंडा", "अंडे", "अण्डा"], ("egg",)),
+    **dict.fromkeys(["egg", "eggs", "anda", "ande", "andaa", "anday", "अंडा", "अंडे", "अण्डा", "muttai"], ("egg",)),
     **dict.fromkeys(["shellfish", "prawn", "prawns", "shrimp", "shrimps", "crab", "crabs", "lobster", "lobsters", "seafood",
-                     "jhinga", "jheenga", "झींगा"], ("shellfish",)),
+                     "jhinga", "jheenga", "झींगा", "eral", "iral"], ("shellfish",)),
 }
+_SPLIT_WORDS = {("sea", "food"): "seafood", ("shell", "fish"): "shellfish", ("pea", "nut"): "peanut", ("pea", "nuts"): "peanuts",
+                ("ground", "nut"): "groundnut", ("ground", "nuts"): "groundnuts"}
 # Allergens only when the user talks about an allergy. "No paneer" is about one ingredient, not all dairy.
 _DAIRY_FOODS = {"paneer", "cheese", "butter", "makhan", "curd", "dahi", "cream", "malai", "ghee", "yogurt", "yoghurt"}
 # Checkable because it shows up in dish names.
-_NAME_WORDS = {"paneer": "paneer", "chicken": "chicken", "mutton": "mutton", "fish": "fish", "murga": "chicken"}
+_NAME_WORDS = {"paneer": "paneer", "chicken": "chicken", "mutton": "mutton", "fish": "fish", "murga": "chicken", "kozhi": "chicken", "meen": "fish"}
 # Things people ask to leave out that the menu data says nothing about. Reported, never silently dropped.
 _UNCHECKABLE = {"onion", "onions", "pyaz", "pyaaz", "garlic", "lehsun", "lahsun", "mushroom", "mushrooms", "sugar", "msg",
                 "ajinomoto", "coriander", "dhaniya", "ginger", "adrak", "coconut", "sesame", "til", "mustard", "corn", "potato",
                 "potatoes", "aloo", "tomato", "tomatoes", "beef", "pork", "bacon", "mayo", "cheese", "butter", "curd", "dahi",
-                "cream", "ghee", "प्याज", "लहसुन"}
-_NONVEG_WORDS = {"chicken", "mutton", "lamb", "fish", "prawn", "prawns", "shrimp", "crab", "keema", "murga", "machli", "meat", "seafood"}
-_EGG_WORDS = {"egg", "eggs", "anda", "ande", "andaa", "anday", "अंडा", "अंडे"}
+                "cream", "ghee", "प्याज", "लहसुन", "vengayam", "poondu"}
+_NONVEG_WORDS = {"chicken", "mutton", "lamb", "fish", "prawn", "prawns", "shrimp", "crab", "keema", "murga", "machli", "meat", "seafood", "kozhi", "meen"}
+_EGG_WORDS = {"egg", "eggs", "anda", "ande", "andaa", "anday", "अंडा", "अंडे", "muttai"}
 _DISH_WORDS = {"biryani", "biryanis", "rice", "fried", "curry", "roll", "rolls", "noodles", "noodle", "dosa", "dosas", "thali",
                "masala", "chikki", "salad", "sandwich", "sandwiches", "soup", "khichdi", "paratha", "idli", "vada", "puri", "bhaji",
                "manchurian", "tikka", "bhature", "upma", "brownie", "rasmalai", "jamun", "custard", "dabeli", "chaat", "bowl",
@@ -131,6 +143,8 @@ zyada andar upar neeche vegetarian make made add remove change swap replace quan
 recommended suggest suggestion brother sister wife husband son daughter kid kids mom dad mother father boss colleague guest
 कुछ भी खाना चाहिए दो भेजो you your yours choose pick decide whichever whichever's either fits suit let let's go
 chatpata crispy comfort surprise dono wahi eat eating ate khata khati khaana fried oily
+enakku enaku venum vendum venuma iruku irukku iruka mattum podhum konjam romba nalla edhavadhu sollu sollunga kudunga kodunga anuppunga varanum vaanga kondu
+enga namma dhaan um la ah saapida sapida poga
 """.split())
 
 _HINTS = {"light", "lite", "healthy", "heavy", "fried", "oily", "filling", "simple", "plain", "warm", "cheap", "cheaper", "sasta",
@@ -149,6 +163,9 @@ _HINDI_SCALE = {"sau": 100, "सौ": 100, "hazaar": 1000, "hazar": 1000, "ह�
 _HALF_MORE = {"saadhe", "sadhe", "saade", "sade", "साढ़े"}   # saadhe teen sau = 350
 _BEFORE_BARE_SAU = {"", ",", "rs", "sirf", "bas", "max", "under", "below", "within", "budget", "ka", "ki", "ke", "hai"}
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+_TA_MINUTES_RE = re.compile(r"nimi[sc]h?(?:am|a?th?u(?P<inside>k?k?ulla|la))")
+_TA_HOURS_RE = re.compile(r"nera(?:m|th?u(?P<inside>k?k?ulla|la))")
 
 _TOKEN_RE = re.compile(
     r"[0-9०-९]+(?:,[0-9०-९]{2,3})*(?:\.[0-9०-९]+)?(?:[kK](?![A-Za-z]))?"  # 300  2,000  1.5k  ३००
@@ -171,7 +188,7 @@ class _Text:
 
     def __init__(self, raw: str):
         self.raw = raw[:MAX_TEXT]
-        self.toks = _merge_ranges(_merge_numbers(_tokenise(self.raw)), self.raw)
+        self.toks = _merge_ranges(_merge_numbers(_merge_split_words(_tokenise(self.raw))), self.raw)
         self.norm = " ".join(t.norm for t in self.toks)
         self._starts: list[int] = []
         pos = 0
@@ -219,11 +236,36 @@ def _tokenise(raw: str) -> list[_Tok]:
             if t == "/" and raw[m.end():m.end() + 1] == "-":  # "Rs 150/-"
                 continue
             spaced = raw[max(0, m.start() - 1):m.start()].isspace()
-            is_break = t in ",;.!?()\n" or (t in "-–—" and spaced)
+            is_break = t in ",;.!?()\n" or (t in "-–—" and spaced and not (out and out[-1].norm == "allergic"))      # "allergies - dairy"
             if not is_break or (t == "." and out and out[-1].norm == "rs"):  # "Rs. 450" is not two clauses
                 continue
             t = ","
+        before = out[-1].norm if out else ""
+        if t == "la" and before in ("min", "hr", "rs"):            # Tamil "in". Elsewhere it may be the Hindi "la do" (bring)
+            t = "mein"
+        elif m2 := _TA_MINUTES_RE.fullmatch(t) or (before == "mani" and _TA_HOURS_RE.fullmatch(t)):     # "8 mani" by itself is 8 o'clock
+            start = out.pop().start if before == "mani" else m.start()
+            out.append(_Tok("hr" if before == "mani" else "min", start, m.end()))
+            if not m2["inside"]:
+                continue
+            t = "andar"
+        elif t in ("vegetarian", "jain", "eggetarian") and before == "naan" and (len(out) == 1 or out[-2].norm == ","):
+            out[-1] = _Tok("iam", out[-1].start, out[-1].end)       # Tamil "I", not the bread
+        if t.endswith("free") and t[:-4] in _ALLERGEN_WORDS:      # "glutenfree"
+            out.append(_Tok(t[:-4], m.start(), m.end() - 4))
+            t = "free"
         out.append(_Tok(t, m.start(), m.end()))
+    return out
+
+
+def _merge_split_words(toks: list[_Tok]) -> list[_Tok]:
+    """'sea food' -> seafood"""
+    out: list[_Tok] = []
+    for t in toks:
+        if out and (word := _SPLIT_WORDS.get((out[-1].norm, t.norm))):
+            out[-1] = _Tok(word, out[-1].start, t.end)
+        else:
+            out.append(t)
     return out
 
 
@@ -323,7 +365,13 @@ _AT_MOST = (
 )
 _NO_COUPON = r"(?! (?:coupon|voucher|off|discount|cashback|gift|credits?|card|points)\b)"
 _ALL_I_HAVE = r"(?:all|the most|about all)(?: (?:that|what))? (?:i|we|ive|iam|weare)\b"
+_THE_BUDGET = r"(?:it|that|this|(?:(?:the|my|our) )?(?:budget|limit|cap|total|price|max|bill|spend))"
 _MONEY_PATTERNS = [
+    # an edit: "actually, make it ₹350", "raise the budget to 600", "no wait, 350 rupees", "350 instead", or just "₹350"
+    rf"(?<!\S){_AMOUNT}{_NOT_MONEY} then(?= ,|$)", rf"\b(?:drop|push|bring|take) (?:the|my|our) (?:budget|limit|cap|max)(?: up| down)? to {_AMOUNT}{_NOT_MONEY}",
+    rf"\b(?:make|set|change|raise|increase|lower|reduce|decrease|cut|bump) {_THE_BUDGET}(?: up| down)?(?: to| at)? {_AMOUNT}{_NOT_MONEY}(?! (?:one|wala|wali)\b)",
+    rf"\b(?:wait|actually|sorry|i mean|rather)(?: ,)? {_AMOUNT}(?= ,|$)", rf"(?<!\S)(?<!the ){_AMOUNT}{_NOT_MONEY} instead\b",
+    rf"^(?P<c1>rs) {_N}(?: please)?$", rf"^{_N} (?P<c2>rs)(?: please)?$", rf"(?<!\S)(?P<c1>rs) {_N} only\b", rf"(?<!\S){_N} (?P<c2>rs) only\b",
     rf"\b{_AT_MOST} {_AMOUNT}{_NOT_MONEY}",
     rf"\bkeep (?:it|this|that|the bill|the total|the price|total|bill) (?:to|at) {_AMOUNT}{_NOT_MONEY}",
     rf"\b(?:budget|limit|cap|total|max (?:total|budget|price|spend|amount))"
@@ -339,9 +387,9 @@ _MONEY_PATTERNS = [
     rf"\b(?:only have|have only|only got|got only|i only have|just have|mere paas sirf|mere paas) {_AMOUNT}{_NOT_MONEY}",
     rf"\bsirf {_AMOUNT} (?:hai|hain|hi)\b",
     rf"(?<!\S){_AMOUNT}{_NOT_MONEY}(?: (?:to spend|as (?:the|a|my)|ka|ki|ke|ka hi))? "
-    r"(?:max|tops|or less|or under|or below|or cheaper|at most|at max|andar|ke andar|ke under|ke neeche|se kam|se neeche|tak|"
-    r"budget|limit|cap|ka budget|ki limit|total|in total|all in|overall)\b",
-    rf"(?<!\S){_AMOUNT}{_NOT_MONEY} se (?:zyada|upar)(?: (?:ka|ki|ke))? (?:nahi|na|mat)\b",
+    r"(?:max|tops|or less|or under|or below|or cheaper|at most|at max|andar|ke andar|ke under|ke neeche|(?:se|ke) kam|se neeche|tak|"
+    r"budget|limit|cap|ka budget|ki limit|total|in total|in all|all in|overall)\b",
+    rf"(?<!\S){_AMOUNT}{_NOT_MONEY} (?:se|ke) (?:zyada|upar)(?: (?!aur\b|and\b)\w+){{0,2}} (?:nahi|na|mat)\b",
     rf"(?<!\S){_AMOUNT} is (?:{_ALL_I_HAVE}|(?:my|our|the)(?: absolute| total| upper| max)? (?:limit|max|budget|cap|ceiling)\b)",
     rf"\b(?:wallet|purse|pocket|account|gpay|paytm|upi|jeb)(?: (?:has|have|only|just|mein|me|is|with|got|sirf|there))* {_AMOUNT}{_NOT_MONEY}",
     rf"\b(?:i|we|ive)(?: (?:only|just|have|got))+ (?P<c1>rs) {_N}{_NO_COUPON}", rf"\b(?:i|we|ive)(?: (?:only|just|have|got))+ {_N} (?P<c2>rs){_NO_COUPON}",
@@ -367,18 +415,20 @@ _TIME_PATTERNS = [
     # the subject has to be the food: "it needs to be here in 25 min", never "I reach home in 25 min"
     rf"\b(?:it|food|order|this|that|delivery|lunch|dinner|breakfast|meal|something|anything|everything)"
     rf"(?: (?!(?:i|we|iam|he|she|they|my|our)\b)[a-z]+){{0,5}} {_ARRIVES}(?: (?!(?:i|we)\b)[a-z]+){{0,2}} (?:in|before) {_DUR}",
+    rf"\b(?:deliver(?:ed|y)?|arriv(?:e|es|ing)|here|(?:need|want|get|bring|send) (?:it|this|that|food))(?: (?!(?:i|we)\b)[a-z]+){{0,2}} by {_DUR}",
     rf"(?<!\S){_DUR} is (?:{_ALL_I_HAVE}|(?:my|the) (?:limit|max)\b)",
     rf"\b(?:i|we|ive)(?: (?:have|got))? (?:only|just)(?: (?:have|got))? {_DUR}",
     rf"(?<!\S){_DUR} delivery\b",
     rf"(?<!\S){_DUR} (?:max|tops|or less|or under|or sooner|or faster|at most|andar|ke andar|ke under|se kam|se pehle|tak)\b",
-    rf"(?<!\S){_DUR} se (?:zyada|upar)(?: (?:ka|ki|ke))? (?:nahi|na|mat)\b",
+    rf"(?<!\S){_DUR} se (?:zyada|upar)(?: (?!aur\b|and\b)\w+){{0,2}} (?:nahi|na|mat)\b",
+    rf"\breach (?:me|us) (?:in|within|before) {_DUR}",
 ]
 _TIME_RE = [re.compile(p) for p in _TIME_PATTERNS]
 # "in 30 minutes" is a delivery limit unless the sentence is about where the user will be.
 _LOOSE_TIME_RE = [re.compile(rf"\bin {_DUR}"), re.compile(rf"(?<!\S){_DUR} (?:mein|me|main)\b")]
 _SCHEDULE_RE = re.compile(r"\b(?:home|reach|reaching|meeting|flight|train|bus|class|call|leave|leaving|guests?|starts?|starting|"
-                          r"back|landing|movie|match|office|free|opens?|opening|closes?|closing|ghar|pahunch\w*|nikal\w*|remind|raha|rahi)\b")
-_PAST_RE = re.compile(r"\b(?:last time|yesterday|last week|took|paid|was|tha|thi|the last|ordered)\b")
+                          r"back|landing|movie|match|office|free|opens?|opening|closes?|closing|ghar|pahunch\w*(?! ja)|nikal\w*|remind|raha|rahi)\b")
+_PAST_RE = re.compile(r"\b(?:last time|yesterday|last week|took|paid|ate|was|tha|thi|the last|ordered)\b")
 
 _NO_BUDGET_RE = re.compile(r"\b(?:no (?:budget |price )?limit|(?:budget|price|money|cost) (?:dont matter|no bar|is no (?:issue|problem|bar)|is not an? (?:issue|problem))|"
                            r"(?:ignore|forget) (?:the |my )?(?:budget|limit|price)|go over (?:the |my )?(?:budget|limit)|over budget is ok|kitna bhi)\b")
@@ -470,34 +520,37 @@ def _time(text: _Text, used: set[int]) -> list[Constraint]:
 
 # ------------------------------------------------------------------ ingredients
 _NEG_BEFORE = [p.split() for p in (
-    "nothing that contains", "nothing that has", "nothing containing", "nothing with", "dont want any", "dont want", "dont eat",
-    "dont like", "dont add", "dont put", "dont include", "dont use", "cant have", "cant eat", "cant do", "cant take",
+    "not a single thing", "nothing at all", "nothing that contains", "nothing that has", "nothing containing", "nothing with", "dont want any", "dont want", "dont eat",
+    "dont like", "dont add", "dont put", "dont include", "dont use", "dont send", "dont give me", "dont give", "dont bring", "dont order", "dont get", "dont pick", "cant have", "cant eat", "cant do", "cant take",
     "cant tolerate", "never eat", "iam off", "staying off", "stay away from", "staying away from", "cut out", "given up", "leave out", "hold the", "free of", "free from", "without", "avoiding", "avoid", "skip", "exclude",
     "excluding", "except for", "except", "other than", "cant digest", "cant stomach", "cant stand", "cant handle", "hate", "hates",
     "dislike", "dislikes", "not a fan of", "not eating", "not having", "not ok to eat", "not ok to have", "no longer eat", "stopped eating",
     "gave up", "dont do", "dont consume", "dont touch", "never touch", "stay off", "keep away from", "steer clear of", "no more", "0", "apart from", "anything but", "everything but", "minus", "sans", "bina", "no")]
 _ALLERGY_BEFORE = [p.split() for p in ("allergic to", "intolerant to", "allergic for", "allergic from", "allergic reaction to",
-                                       "allergic reactions to", "allergic", "reaction to", "reactions to", "react to", "reacts to",
+                                       "allergic reactions to", "allergic 2", "allergic", "reaction to", "reactions to", "react to", "reacts to",
                                        "react badly to", "reacts badly to", "hives from", "rash from", "rashes from", "sick from",
                                        "ill from", "break out from", "breaks out from")]
+_IF_EATEN = [p.split() for p in ("if i eat", "when i eat", "whenever i eat", "if i have", "when i have", "after eating")]      # "I get hives if I eat egg"
+_ILL_RE = re.compile(r"\b(?:hives|rash|rashes|sick|ill|itch\w*|swell\w*|vomit|puke|throw up|cramps|die|hospital|react|reaction|unwell)\b")
 _WHO = r"(?:me|us|him|her|them|my \w+)"
 _SOFTENER = r"^(?:(?:is|are|will|would|could|can|might|may|literally|actually|really|always|just|also|definitely|strictly|totally|completely|a|an) )*"
 # "peanuts could kill me", "shrimp makes me sick"
 _HARMS_RE = re.compile(_SOFTENER + rf"(?:kills? {_WHO}|poison|deadly|fatal|lethal|dangerous|(?:make|makes|made) {_WHO}(?: \w+)? "
-                       r"(?:sick|ill|itch|itchy|sneeze|swell|vomit|puke|unwell|bloated)\b|"
+                       r"(?:sick|ill|itch|itchy|sneeze|swell|vomit|puke|unwell|bloated|hurt|ache)\b|"
                        rf"(?:give|gives|gave) {_WHO}(?: \w+)? (?:hives|rash|rashes|allergic|cramps|gas|acidity|trouble|problems?|pain|headaches?|migraines?)\b|"
-                       rf"(?:upset|upsets) (?:me|us|my|his|her)\b|(?:dont|not) (?:agree|sit)(?: well)? with {_WHO}|(?:problem|issue) for {_WHO})")
+                       rf"(?:upset|upsets) (?:me|us|my|his|her)\b|(?:dont|not) (?:agree|sit)(?: well)? with {_WHO}|(?:problem|issue) for {_WHO}|"
+                       r"and (?:i|me|we|my \w+) (?:really |just )?dont (?:get along|mix|agree)\b)")
 # "gluten is a no-go", "paneer is off limits"
-_OFF_LIMITS_RE = re.compile(_SOFTENER + r"(?:(?:no go|off limits|not ok|not an option|out of the question|banned|forbidden)\b|(?:strict|big|hard|firm|absolute) no(?= ,|$))")
+_OFF_LIMITS_RE = re.compile(r"^(?:is|are) out(?= ,|$)|" + _SOFTENER + r"(?:(?:no go|off limits|off the table|not ok|not an option|out of the question|banned|forbidden)\b|(?:strict|big|hard|firm|absolute) no(?= ,|$)|no for " + _WHO + r"\b)")
 # Statements that there is no such limit. Those ending in "allergic" deny every allergy, the others only what they name.
 _NOT_ALLERGIC = [p.split() for p in (
     "not allergic to", "no allergic to", "dont have any allergic to", "no known allergic to", "no problem with", "no issue with",
     "no issues with", "dont mind", "ok with", "no need to avoid", "allergic to nothing", "no allergic", "no known allergic",
     "not allergic", "dont have any allergic", "dont have allergic", "without any allergic", "zero allergic")]
-_LEAD_FILLER = {"any", "the", "a", "an", "added", "all", "kind", "of", "koi", "bhi"}
+_LEAD_FILLER = {"any", "the", "a", "an", "added", "all", "kind", "of", "koi", "bhi", "anything", "containing", "contains", "with", "that", "has", "made", "food", "dish", "dishes"}
 _LIST_FILLER = {"any", "added", "products", "product", "items", "based", "stuff", "bhi", "ka", "ki", "ke"}
 _LIST_START = {",", "a", "an", "the", "and", "or", "have", "has", "with", "severe", "bad", "my"}
-_AFTER_NEG_GAP = {"bilkul", "cheez", "cheeze", "chiz", "cheezein", "wala", "wali", "vala", "to", "bhi", "ka", "ki", "ke", "products", "product", "se", "kuch"}
+_AFTER_NEG_GAP = {"saapida", "sapida", "um", "bilkul", "cheez", "cheeze", "chiz", "cheezein", "wala", "wali", "vala", "to", "bhi", "ka", "ki", "ke", "products", "product", "se", "kuch"}
 
 
 def _term(w: str) -> bool:
@@ -563,6 +616,7 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
     words = text.words()
     n = len(words)
     found: dict[tuple[str, str], str] = {}
+    by_word: dict[tuple[str, str], str] = {}
     rejected: set[int] = set()
 
     def add(positions: list[int], first: int, last: int, allergy: bool) -> None:
@@ -574,16 +628,22 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
                         out.unchecked.append(label)
                 else:
                     found.setdefault((kind, value), text.quote(first, last))
+                    by_word.setdefault((kind, value), words[p])
         rejected.update(positions)
         used.update(range(first, last + 1))
 
     def release(positions: list[int], first: int, last: int) -> None:
         for p in positions:
-            for a in _ALLERGEN_WORDS.get(words[p], ()):
+            both = _ALLERGEN_WORDS.get(words[p], ())
+            for a in both:
                 if f"avoid_allergen:{a}" not in out.releases:
                     out.releases.append(f"avoid_allergen:{a}")
+                # "no peanuts... wait, peanuts are fine" takes it back. "No peanuts, other nuts are fine" doesn't.
+                if len(both) == 1 or by_word.get(("avoid_allergen", a)) == words[p]:
+                    found.pop(("avoid_allergen", a), None)
             if words[p] in _NAME_WORDS:
                 out.releases.append(f"avoid_name:{_NAME_WORDS[words[p]]}")
+                found.pop(("avoid_name", _NAME_WORDS[words[p]]), None)
         used.update(range(first, last + 1))
 
     i = 0
@@ -597,7 +657,8 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
             i = last + 1
             continue
         # 2. "allergic to X", "no X", "without X"
-        allergy = next((p for p in _ALLERGY_BEFORE if _starts(words, i, p)), None)
+        allergy = next((p for p in _ALLERGY_BEFORE if _starts(words, i, p)), None) or next(
+            (p for p in _IF_EATEN if _starts(words, i, p) and _ILL_RE.search(text.clause(i, i))), None)
         phrase = allergy or next((p for p in _NEG_BEFORE if _starts(words, i, p)), None)
         if phrase and i not in used:
             hits = _scan_list(words, i + len(phrase))
@@ -615,18 +676,23 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
             hits, j = [i], i + 1
             # "Kadai Paneer, gluten free" is a dish and a limit. Only a stand-alone allergen joins a list across a comma.
             standalone = words[i] in _ALLERGEN_WORDS and (i == 0 or words[i - 1] in _LIST_START)
-            joiners = ("and", "or", ",") if standalone else ("and", "or")
+            joiners = ("and", "or", "um", ",") if standalone else ("and", "or", "um")        # "cashew um almond um vendam"
             while j < n and (_term(words[j]) or (words[j] in joiners and j + 1 < n and _term(words[j + 1]))):
                 if _term(words[j]):
                     hits.append(j)
                 j += 1
+            if words[j:j + 2] == ["and", "meat"]:            # "anda aur meat bilkul nahi"; the meat is read in _diet
+                j += 2
             k = j
             while k < n and k - j < 2 and words[k] in _AFTER_NEG_GAP:
                 k += 1
             word = words[k] if k < n else ""
             first = i - 1 if i and words[i - 1] == "tree" else i
-            if word in ("allergic", "intolerant"):
-                denied = i > 0 and (words[i - 1] == "no" or words[max(0, i - 3):i][-3:] in (["dont", "have", "a"], ["dont", "have", "any"]))
+            trouble = word in ("problem", "dikkat", "takleef", "pareshani") and words[k - 1] == "se"          # "dairy se problem hai"
+            if word in ("allergic", "intolerant") or trouble:
+                no_such = words[k + 1:k + 2] == ["nahi"] and (trouble or words[k + 2:k + 3] in ([], [","], ["hai"])) and not {
+                    "but", "lekin", "par", "magar", "aana"} & set(words[k:])      # "peanut allergy nahi hai", but not "paneer se allergy nahi hai but doodh se hai"
+                denied = no_such or not trouble and i > 0 and (words[i - 1] == "no" or words[max(0, i - 3):i][-3:] in (["dont", "have", "a"], ["dont", "have", "any"]))
                 (release(hits, first, k) if denied else add(hits, first, k, True))
                 i = k + 1
                 continue
@@ -666,12 +732,12 @@ def _ingredients(text: _Text, used: set[int], out: ParsedIntent) -> set[int]:
 # the meal: "I'm veg", "veg food", "something veg under 300". "vegetarian" in full always does.
 _VEG_NEXT = (r"(?:food|foods|khana|khaana|meals?|dinner|lunch|breakfast|snacks?|options?|dish|dishes|restaurant|place|hona|chahiye|"
              r"please|bhej\w*|mangwa\w*|manga\w*|dila\w*|khila\w*|dedo|dena|lao|bata\w*|dikha\w*|order|khate|khati|khata|only|hi|wala|items?|hoon|hu|hun|hain|hai|diet|person|people|and|but|so|under|below|within|"
-             r"max|in|with|without|no|for|,)")
+             r"max|in|with|without|no|for|that|which|from|today|tonight|,)")
 _VEG_RE = re.compile(rf"(?<!non )(?<!not )(?<!not a )\b(?:(?:iam|weare|i am|we are|main|mai)(?: all| a)? )?"
                      rf"(?:vegetarian\b|(?:pure |strictly |only |sirf )?veg(?= {_VEG_NEXT}(?: |$)|$))")
 _NO_NONVEG_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat|not) (?:any )?(?:non veg|nonveg)\b"
                            r"|\b(?:non veg|nonveg)(?: bilkul)? (?:nahi|mat|na)\b")
-_NO_MEAT_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat) (?:any )?meat\b|\bmeat ?(?:free|less)\b")
+_NO_MEAT_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat) (?:any )?meat\b|\bmeat ?(?:free|less)\b|\bmeat(?: bilkul)? (?:nahi|mat|na)\b")
 # "don't eat meat or eggs", "no eggs or meat"
 _NO_MEAT_NO_EGG_RE = re.compile(r"\b(?:no|without|avoid|skip|bina|dont want|dont eat|cant eat|never eat|not eating) (?:any )?(?:"
                                 r"meat(?: ,)?(?: (?:or|and|no|any|fish|chicken|mutton|seafood|,))* eggs?|eggs?(?: ,)?(?: (?:or|and|no|any|,))* meat)\b")
@@ -716,6 +782,8 @@ def _diet(text: _Text, used: set[int], rejected: set[int], out: ParsedIntent) ->
 # ------------------------------------------------------------------ soft signals
 _MILD_RE = re.compile(r"\b(?:mild|(?:not|no|less|kam|without|bina|avoid|dont want|dont make it|cant eat|cant have|zyada)(?: (?:too|very|so|that|much|zyada|it|be|any))* (?:spicy|spices?)(?: (?:nahi|mat|na|kam))?|spicy (?:kam|nahi|mat|na))\b")
 _SPICY_RE = re.compile(r"\bspicy\b")
+# "Is it spicy?" asks; it doesn't order spicy food. "Is there anything spicy?" does.
+_SPICE_QUESTION_RE = re.compile(r"^(?:is|are|was|were|will|does|how)\b(?!.*\b(?:there|about|possible|make|get)\b).*\bspicy\b|\b(?:ye|yeh|wo|woh|isme|ismein)\b.*\bspicy (?:hai|h|hoga|hota)\b")
 _QTY_RE = [re.compile(p) for p in (
     r"\bmake (?:it|that) (?P<q>\d+)(?= |$)(?! rs)", r"\bquantity (?:to |is |of )?(?P<q>\d+)(?= |$)", r"\bx (?P<q>\d+)(?= |$)",
     r"(?<!\S)(?P<q>\d+) (?:x|plates?|portions?|servings?|pieces?)\b",
@@ -724,7 +792,9 @@ _QTY_RE = [re.compile(p) for p in (
 
 
 def _soft(text: _Text, used: set[int], out: ParsedIntent) -> None:
-    if m := _MILD_RE.search(text.norm):
+    if _SPICE_QUESTION_RE.search(text.norm):
+        pass
+    elif m := _MILD_RE.search(text.norm):
         a, b = text.tokens_of(*m.span())
         out.constraints.append(Constraint("max_spice", 2, text.quote(a, b), "soft"))
     elif m := _SPICY_RE.search(text.norm):
@@ -739,6 +809,42 @@ def _soft(text: _Text, used: set[int], out: ParsedIntent) -> None:
             break
 
 
+# ------------------------------------------------------------------ the same request, or a new one?
+# A new request drops the old budget and time limit, so it has to look like one: an order for a named food or a meal ("get me a brownie", "dinner
+# for 4 under 2000"). Whatever else people say on the way ("how long will it take?", "less spicy please", "the masala dosa") is about the request
+# they already made. A limit kept too long shows in the preview, with the user's words next to it. A limit lost doesn't show anywhere.
+_NEW_ORDER_RE = re.compile(r"\b(?:new|fresh|separate|naya|nayi) order\b|\bstart (?:over|again|afresh|from scratch)\b")
+_ASIDE_RE = re.compile(r"^(?:what|whats|which|who|when|where|why|how|is|are|was|does|do (?:you|they|u)|did|kya|kitn[aei]|kaun\w*|konsa|kab|kahan|kaise|kyun?|tell me)\b"
+                       r"|\b(?:else|others?|(?:less|more)(?! than)|cheaper|costlier|better|faster|quicker|sooner|spicier|milder|lighter|healthier|bigger|larger|smaller|closer|nearer|kuch aur)\b"
+                       r"|\b(?:go|going) with\b|\b(?:i'll|ill|i will|we'll|we will) (?:take|have|go|try|eat)\b")
+_ORDERS_RE = re.compile(r"\b(?:order|get|bring|send|buy|find|fetch|search|look(?:ing)? for|show|give|want|need|craving|crave|fancy|feel like|in the mood|(?:i'd|would|wud) (?:like|love)|"
+                        r"mangwa\w*|manga\w*|bhej\w*|chahiye|chahie|khana hai|khani hai|khila\w*|dila\w*|la do|lao|de do|dedo|venum|vendum|k[uo]dunga|anupp\w*)\b")
+_MEAL_RE = re.compile(r"\b(?:dinner|lunch|breakfast|brunch|supper|snacks?|desserts?|nashta)\b")
+_POINTING = {"the", "that", "this", "those", "these", "my", "your", "wo", "woh", "ye", "yeh", "wahi", "yahi"}
+
+
+def allergens_in(word: str) -> tuple[str, ...]:
+    """"cashews" -> ("tree_nut",)"""
+    return _ALLERGEN_WORDS.get(word, ())
+
+
+def foods_among(words: list[str], menu: str) -> list[str]:
+    """The words that name a food, going by `menu` (catalog.food_words()): ["dosa"] out of ["dosa", "refund"]."""
+    return [w for w in words if re.search(rf"\b{re.escape(w[:-1] if w.endswith('s') and len(w) > 4 else w)}s?\b", menu)]
+
+
+def _starts_anew(text: _Text, out: ParsedIntent, menu: str | None) -> bool:
+    if _NEW_ORDER_RE.search(text.norm):
+        return True
+    if _FOLLOWUP_RE.search(text.norm) or out.releases or out.loosen or _ASIDE_RE.search(text.norm):
+        return False
+    foods, words = out.food_words if menu is None else foods_among(out.food_words, menu), text.words()
+    if any(w in foods and i and words[i - 1] in _POINTING for i, w in enumerate(words)):      # "I want the masala dosa" picks one
+        return False
+    meal = bool(_MEAL_RE.search(text.norm))
+    return bool(foods or meal) and bool(_ORDERS_RE.search(text.norm)) or meal and bool(out.constraints)
+
+
 # ------------------------------------------------------------------ public API
 _FOLLOWUP_RE = re.compile(
     r"^(?:yes|yeah|yep|ok|sure|haan|ha|actually|also|and|but|wait|hmm|instead|same|sorry|that's too)\b|^(?:no|nahi|nope)(?: ,|$)"
@@ -746,7 +852,8 @@ _FOLLOWUP_RE = re.compile(
     r"badal|hata|hatao|kar do|aur ek|ek and|isko|usko|cheaper one|the first|the second|first one|second one)\b")
 
 
-def parse(text: str | None) -> ParsedIntent:
+def parse(text: str | None, menu: str | None = None) -> ParsedIntent:
+    """`menu`: every word that names a food (catalog.food_words()). With it, "I need a refund" isn't taken for a new order."""
     out = ParsedIntent()
     t = _Text(text or "")
     if not t.toks:
@@ -772,4 +879,5 @@ def parse(text: str | None) -> ParsedIntent:
     # Lifting a limit ("peanuts are fine") is an edit; words that ask for nothing new ("you choose") are an answer.
     asks_for_something = bool(out.constraints or out.food_words or out.hints)
     out.is_followup = bool(_FOLLOWUP_RE.search(t.norm) or out.releases or out.loosen or not asks_for_something)
+    out.starts_anew = _starts_anew(t, out, menu)
     return out

@@ -72,12 +72,13 @@ def test_anything_less_clear_is_left_to_the_llm(live_server, text):
 
 
 def test_none_of_the_other_requests_is_misread(live_server):
-    """In these 364 requests, five are a wish for somebody on the order."""
+    """In these 661 requests, six are a wish for somebody on the order."""
     here = Path(__file__).parent
     texts = {json.loads(line)["text"] for line in (here.parent / "evals/data/utterances.jsonl").read_text().splitlines()}
     texts |= {i["text"] for i in json.loads((here.parent / "data/intents.json").read_text())}
-    assert len(texts) == 364 and {t for t in texts if read(t)} == {
-        "I want prawn curry", "can I get some prawn curry", "can you get me egg fried rice", "I'm non vegetarian", "I'm vegetarian, egg fried rice please"}
+    assert len(texts) == 661 and {t for t in texts if read(t)} == {
+        "I want prawn curry", "can I get some prawn curry", "can you get me egg fried rice", "I'm non vegetarian", "I'm vegetarian, egg fried rice please",
+        "I'm vegetarian but order me butter chicken"}
 
 
 # ------------------------------------------------------------------ in the chat

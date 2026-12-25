@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from functools import lru_cache
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
@@ -52,6 +52,13 @@ def food_words() -> str:
     return re.sub(r"\(.*?\)|\bstreet\b", "", words.lower())    # "(Large)", "(Special)" and "Street Food" don't name a food
 
 
+@lru_cache(maxsize=1)
+def cuisines() -> dict[str, str]:
+    """Restaurant id -> cuisine"""
+    with session_scope() as db:
+        return {rid: cuisine for rid, cuisine in db.execute(select(Restaurant.id, Restaurant.cuisine))}
+
+
 def kind_of(text: str | None) -> tuple[str | None, list[str]]:
     """(kind of food, words of its name). "Non veg" is a kind, and nothing on a menu is called that: searching for it found Veg Manchurian.
     "non veg biryani" -> nonveg, [biryani]; "any veg dish" -> veg, []; but "veg biryani" is a name."""
@@ -84,8 +91,12 @@ def covers(tokens: list[str], dish: Dish, rest: Restaurant) -> bool:
     return all(t in food for t in tokens) or all(t in rname for t in tokens)
 
 
+def _called(tokens: list[str], dish: Dish | DishOut) -> bool:
+    return all(t in dish.name.lower() for t in tokens)
+
+
 def dish_out(dish: Dish, user: User, distance_km: float | None) -> DishOut:
-    verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens or [])
+    verdict = rules.check_dish(user.diet, user.allergens or [], dish.veg_type, dish.jain_friendly, dish.allergens)
     return DishOut(
         id=dish.id,
         name=dish.name,
@@ -93,7 +104,7 @@ def dish_out(dish: Dish, user: User, distance_km: float | None) -> DishOut:
         veg_type=dish.veg_type,
         jain_friendly=dish.jain_friendly,
         spice_level=dish.spice_level,
-        allergens=list(dish.allergens or []),
+        allergens=rules.listed(dish.allergens),
         price=dish.price,
         prep_minutes=dish.prep_minutes,
         rating=dish.rating,
@@ -150,6 +161,14 @@ def _cuisine_hint(db: Session, city: str, cuisine: str | None) -> str:
     return "Try a broader query or another cuisine."
 
 
+def _closest_note(misses: list[tuple[float, DishOut, Restaurant]]) -> str:
+    """What only just misses the price or the time, so that "nothing under ₹150" can go on with "the cheapest is ₹160"."""
+    if not misses:
+        return ""
+    _, d, rest = min(misses, key=lambda m: (m[0], -m[1].rating))
+    return f" The closest one that is safe for them: {d.name}, ₹{d.price}, {d.eta_minutes} min, from {rest.name}. It is past their limit, so don't add it: say so, and ask."
+
+
 def search(
     db: Session,
     user: User,
@@ -183,14 +202,15 @@ def search(
 
     stmt = select(Restaurant).where(Restaurant.city == city).options(selectinload(Restaurant.dishes))
     if cuisine:
-        stmt = stmt.where(Restaurant.cuisine.ilike(cuisine.strip()))
+        stmt = stmt.where(func.lower(Restaurant.cuisine) == cuisine.strip().lower())
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= min_rating)
     restaurants = db.scalars(stmt).all()
 
     excluded: Counter[str] = Counter()
     results: list[tuple[float, RestaurantSummary]] = []
-    exact = {"exists": False, "offered": False}    # dishes matching the whole query, not just a word of it
+    exact = {"exists": False, "offered": False, "named": False}    # dishes matching the whole query, not just a word of it
+    misses: list[tuple[float, DishOut, Restaurant]] = []      # only the price or the time is wrong: by how much, what, where
     for rest in restaurants:
         dist = geo.haversine_km(ulat, ulng, rest.lat, rest.lng)
         open_ok, _ = can_take_orders(rest)
@@ -203,6 +223,7 @@ def search(
                 continue  # not what the user asked for; not counted as "excluded"
             full = covers(query_words, dish, rest)
             exact["exists"] |= full
+            exact["named"] |= _called(query_words, dish)
             if not open_ok and not include_closed:
                 excluded["restaurant_closed"] += 1
                 continue
@@ -210,7 +231,7 @@ def search(
                 excluded["out_of_delivery_area"] += 1
                 continue
             d = dish_out(dish, user, dist)
-            extra_hit = [a for a in d.allergens if a in extra_allergens]
+            extra_hit = [a for a in extra_allergens if rules.contains(d.allergens, a)]
             if not include_unsafe and (not d.safe_for_you or extra_hit):
                 for r in d.blocked_reasons or [f"ALLERGEN:{a}" for a in extra_hit]:
                     excluded[r.lower()] += 1
@@ -220,20 +241,17 @@ def search(
             if conflicts:
                 excluded[conflicts[0]] += 1
                 continue
-            if veg_only and d.veg_type != "veg":
-                excluded["not_veg"] += 1
-                continue
-            if max_price is not None and d.price > max_price:
-                excluded["over_max_price"] += 1
-                continue
-            if min_spice is not None and d.spice_level < min_spice:
-                excluded["not_spicy_enough"] += 1
-                continue
-            if max_spice is not None and d.spice_level > max_spice:
-                excluded["too_spicy"] += 1
-                continue
-            if max_eta_minutes is not None and (d.eta_minutes or 0) > max_eta_minutes:
-                excluded["eta_too_long"] += 1
+            wrong = [why for why, is_wrong in (
+                ("not_veg", veg_only and d.veg_type != "veg"),
+                ("over_max_price", max_price is not None and d.price > max_price),
+                ("not_spicy_enough", min_spice is not None and d.spice_level < min_spice),
+                ("too_spicy", max_spice is not None and d.spice_level > max_spice),
+                ("eta_too_long", max_eta_minutes is not None and (d.eta_minutes or 0) > max_eta_minutes),
+            ) if is_wrong]
+            if wrong:
+                excluded[wrong[0]] += 1
+                if set(wrong) <= {"over_max_price", "eta_too_long"}:
+                    misses.append((max(d.price / (max_price or d.price), (d.eta_minutes or 0) / (max_eta_minutes or d.eta_minutes or 1)), d, rest))
                 continue
             exact["offered"] |= full
             matches.append((score, d))
@@ -260,8 +278,10 @@ def search(
             top = ", ".join(f"{k} ({v})" for k, v in excluded.most_common(4))
             note = (
                 "No dishes match all constraints. Matching dishes were excluded for: "
-                f"{top}. Do not relax diet or allergen rules; tell the user and offer a safe alternative "
-                "(e.g. search again without the cuisine/query filter)."
+                f"{top}. Do not relax diet or allergen rules; tell the user"
+                + (" and offer a safe alternative (e.g. search again without the cuisine/query filter)." if query_words or cuisine
+                   else ". That was every dish in the city, so searching again won't help.")
+                + _closest_note([m for m in misses if not exact["named"] or _called(query_words, m[1])])       # for "biryani", not a chaat from Biryani Hub
             )
         elif query_words:
             # No dish/cuisine/restaurant name contains any query word (e.g. "light healthy salad").
@@ -272,15 +292,14 @@ def search(
                 max_spice=max_spice, exclude_allergens=exclude_allergens, include_unsafe=include_unsafe,
                 include_closed=include_closed, sort=sort, limit=limit,
             )
+            relaxed.applied_filters |= {"query": query, "query_relaxed": True}
+            gone = f"'{query}' matches no dish, cuisine or restaurant name in {city}."
             if relaxed.restaurants:
-                relaxed.applied_filters["query"] = query
-                relaxed.applied_filters["query_relaxed"] = True
-                relaxed.note = (
-                    f"'{query}' matches no dish, cuisine or restaurant name in {city}. These are other options that pass every "
-                    f"filter. If the user asked for '{query}' by name, tell them it isn't available before suggesting one of these."
-                ) + _words_note(words)
-                return relaxed
-            note = f"Nothing in {city} matches. {_cuisine_hint(db, city, cuisine)}"
+                relaxed.note = (f"{gone} These are other options that pass every filter. If the user asked for '{query}' by name, "
+                                "tell them it isn't available before suggesting one of these.") + _words_note(words)
+            else:
+                relaxed.note = f"{gone} Without that word: {relaxed.note}"
+            return relaxed
         else:
             note = f"Nothing in {city} matches. {_cuisine_hint(db, city, cuisine)}"
     elif not exact["offered"]:
@@ -317,7 +336,7 @@ def get_restaurant(db: Session, restaurant_id: str) -> Restaurant:
 def menu(db: Session, user: User, restaurant_id: str, include_unsafe: bool = False) -> MenuResult:
     rest = get_restaurant(db, restaurant_id)
     summary = restaurant_summary(rest, user)
-    dist = summary.distance_km
+    dist = geo.haversine_km(*user_point(user), rest.lat, rest.lng)       # not the rounded one: that was a minute off now and then
     rows = sorted(rest.dishes, key=lambda d: d.id)
     dishes = [dish_out(d, user, dist) for d in rows]
     # Allergies and diet from the user's words hide dishes the same way the profile does.

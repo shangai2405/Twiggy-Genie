@@ -6,8 +6,9 @@ those. Here the server reads the user's words itself (services/intent.py, a pars
 refuses a cart that contradicts them, quoting the words back.
 
 Rules:
-  * One active entry per user. A new request replaces it; an edit ("make it two", "under 400 instead")
-    updates it; a placed order clears it; it expires after INTENT_TTL_SECONDS.
+  * One active entry per user. A new request replaces it, and has to be recognisable as one: "get me a
+    brownie", "dinner for 4 under 2000". Anything else ("under 400 instead", "the second one", "how long
+    will it take?") updates or keeps it. A placed order clears it; it expires after INTENT_TTL_SECONDS.
   * Allergies and diet describe the person, so they carry over to the next request.
     Budget, time, spice and quantity describe one meal, so they don't.
   * The profile always applies as well, and is never changed from here. Whichever is stricter wins.
@@ -29,6 +30,7 @@ from app.schemas import ConstraintCheck, IntentResult
 from app.services import intent, rules
 from app.services.errors import DomainError
 from app.services.intent import Constraint
+from app.services.users import lock
 
 PERSON_KINDS = {"avoid_allergen", "avoid_name", "diet"}
 MULTI_KINDS = {"avoid_allergen", "avoid_name"}                    # you can avoid several things; you have one budget
@@ -58,6 +60,12 @@ def constraints_of(entry: IntentLedger | None) -> list[Constraint]:
     return [Constraint(**c) for c in entry.constraints] if entry else []
 
 
+def touch(entry: IntentLedger | None) -> None:
+    """Still being worked on, so it doesn't expire in the middle of a long chat."""
+    if entry:
+        entry.expires_at = _now() + timedelta(seconds=get_settings().intent_ttl_seconds)
+
+
 def clear(db: Session, user: User, reason: str) -> None:
     for row in db.scalars(select(IntentLedger).where(IntentLedger.user_id == user.id, IntentLedger.cleared_at.is_(None))):
         row.cleared_at, row.cleared_reason = _now(), reason
@@ -66,7 +74,7 @@ def clear(db: Session, user: User, reason: str) -> None:
 
 def _merge(old: list[Constraint], parsed: intent.ParsedIntent, new: list[Constraint]) -> list[Constraint]:
     kept = [c for c in old if c.kind not in parsed.releases and f"{c.kind}:{c.value}" not in parsed.releases]
-    if not parsed.is_followup:
+    if parsed.starts_anew:
         kept = [c for c in kept if c.kind in PERSON_KINDS]
     if parsed.wants_meat:                      # "add butter chicken" after "veg please": the user widened it themselves
         kept = [c for c in kept if c.kind != "diet"]
@@ -88,27 +96,30 @@ def record(db: Session, user: User, text: str | None, agent: list[Constraint] | 
     """Read `text` (the user's words) and put its limits in force. Returns the active entry, if any.
     `continues`: whether this message carries on the current request; None lets the parser decide."""
     text = (text or "").strip()[:intent.MAX_TEXT]
+    if text or agent:
+        lock(db, user)             # two agents, or two calls at once: neither may lose the other's limits
     prev = active(db, user)
     if not text and not agent:
         return prev
-    parsed = intent.parse(text)
+    from app.services import catalog
+    parsed = intent.parse(text, catalog.food_words())
     if continues is not None:
-        parsed.is_followup = continues
+        parsed.starts_anew = not continues
     # The agent's reading only fills gaps in the server's. Where both have a limit, the user's words win.
     said = {c.kind for c in parsed.constraints if c.kind not in MULTI_KINDS}
     new = parsed.constraints + [c for c in agent or [] if c.kind not in said
                                 and (c.kind, c.value) not in {(p.kind, p.value) for p in parsed.constraints}]
     if prev and prev.request_text == text:      # the same words on search and again on preview
-        parsed.is_followup = True
+        parsed.starts_anew = False
     merged = _merge(constraints_of(prev), parsed, new)
-    unchecked = list(dict.fromkeys((prev.unchecked if prev and parsed.is_followup else []) + parsed.unchecked))
+    unchecked = list(dict.fromkeys((prev.unchecked if prev and not parsed.starts_anew else []) + parsed.unchecked))
     expires = _now() + timedelta(seconds=get_settings().intent_ttl_seconds)
     if prev and constraints_of(prev) == merged and prev.unchecked == unchecked:
         prev.expires_at = expires
         db.flush()
         return prev
     if prev:
-        clear(db, user, "edited" if parsed.is_followup else "new request")
+        clear(db, user, "new request" if parsed.starts_anew else "edited")
     if not merged and not unchecked:
         return None
     row = IntentLedger(user_id=user.id, request_text=text, constraints=[c.as_dict() for c in merged],
@@ -149,8 +160,9 @@ def _breaks(c: Constraint, items: list[CartItem], total: int, eta: int) -> str:
     if c.kind == "max_eta":
         return f"this order takes about {eta} min" if eta > c.value else ""
     if c.kind == "avoid_allergen":
-        bad = [d.name for d in dishes if c.value in (d.allergens or [])]
-        return f"{', '.join(bad)} contains {str(c.value).replace('_', ' ')}" if bad else ""
+        bad, unsure = ([d.name for d in dishes if rules.contains(d.allergens, str(c.value)) and (rules.UNKNOWN in rules.listed(d.allergens)) == u] for u in (False, True))
+        return "; ".join([*([f"{', '.join(bad)} contains {str(c.value).replace('_', ' ')}"] if bad else []),
+                          *([f"the menu doesn't say what {', '.join(unsure)} contains"] if unsure else [])])
     if c.kind == "avoid_name":
         bad = [d.name for d in dishes if str(c.value) in d.name.lower()]
         return f"the cart has {', '.join(bad)}" if bad else ""
@@ -226,7 +238,7 @@ def dish_conflicts(words: list[Constraint], dish: Dish) -> list[str]:
     for c in words:
         if c.strength != "hard":
             continue
-        if c.kind == "avoid_allergen" and c.value in (dish.allergens or []):
+        if c.kind == "avoid_allergen" and rules.contains(dish.allergens, str(c.value)):
             out.append(f"allergen:{c.value}")
         elif c.kind == "diet" and not rules.diet_allows(str(c.value), dish.veg_type, dish.jain_friendly):
             out.append(f"diet:{c.value}")

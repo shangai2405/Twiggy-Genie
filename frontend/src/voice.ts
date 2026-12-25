@@ -130,9 +130,14 @@ export function listen(h: Handlers): () => void {
   return () => { cancelled = true; finish(); };
 }
 
+/** Stop reading aloud. */
+export function hush() {
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+}
+
 export function speak(text: string) {
   if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
+  hush();
   const u = new SpeechSynthesisUtterance(text.slice(0, 400));
   u.lang = /[\u0900-\u097F]/.test(text) ? "hi-IN" : "en-IN";
   u.rate = 1.05;

@@ -21,7 +21,7 @@ class DishOut(BaseModel):
     veg_type: Literal["veg", "egg", "nonveg"]
     jain_friendly: bool
     spice_level: int = Field(description="0 (none) to 5 (very hot)")
-    allergens: list[str]
+    allergens: list[str] = Field(description="'unknown' if the menu doesn't say")
     price: int = Field(description="Rupees")
     prep_minutes: int
     rating: float
@@ -180,8 +180,9 @@ class IntentResult(BaseModel):
 
 
 class AckRequirement(BaseModel):
-    code: Literal["HIGH_VALUE", "OVER_BUDGET", "CONSTRAINT_OVERRIDE"]
+    code: Literal["HIGH_VALUE", "OVER_BUDGET", "CONSTRAINT_OVERRIDE", "DIET_EXCEPTION"]
     message: str
+    dishes: list[str] = Field(default_factory=list, description="DIET_EXCEPTION: which dishes")
 
 
 class Address(BaseModel):
@@ -284,6 +285,7 @@ class ProfileOut(BaseModel):
     allergens: list[str]
     city: str
     address_line: str
+    address_is_default: bool = Field(False, description="True if the user hasn't given an address yet, so orders go to the city centre")
     lat: float | None
     lng: float | None
     default_budget: int
@@ -293,11 +295,11 @@ class ProfileOut(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(None, max_length=120)
     diet: str | None = None
-    allergens: list[str] | None = None
+    allergens: list[str] | None = Field(None, max_length=20)
     city: str | None = None
-    address_line: str | None = None
-    lat: float | None = None
-    lng: float | None = None
+    address_line: str | None = Field(None, max_length=255)
+    lat: float | None = Field(None, ge=-90, le=90, allow_inf_nan=False)
+    lng: float | None = Field(None, ge=-180, le=180, allow_inf_nan=False)
     default_budget: int | None = Field(None, ge=50, le=100000)

@@ -12,12 +12,12 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
-from app.models import CartItem, Dish, Order, OrderConfirmation, OrderItem, Restaurant, User
+from app.models import CartItem, Dish, Order, OrderConfirmation, OrderItem, OrderPlan, Restaurant, User
 from app.schemas import AckRequirement, Address, CartLine, KitchenStep, KitchenView, OrderList, OrderOut, OrderRef, PersonView, PreviewResult, RestaurantRef, TimelineStep
 from app.services import cart as cart_svc
 from app.services import ledger, planner, rules
 from app.services.errors import DomainError, not_found
-from app.services.users import user_address
+from app.services.users import lock, user_address
 
 CANCELLABLE = ("PLACED", "ACCEPTED")
 FINAL = ("DELIVERED", "CANCELLED")
@@ -35,9 +35,16 @@ def as_utc(dt: datetime | None) -> datetime | None:
 
 
 # ---------------------------------------------------------------- preview
-def required_acks(user: User, total: int) -> list[AckRequirement]:
+def required_acks(user: User, total: int, items: list[CartItem], group: OrderPlan | None) -> list[AckRequirement]:
     s = get_settings()
     acks = []
+    # The agent says who is eating. If it made up a guest, meat could be ordered on a vegetarian's account with an ordinary yes.
+    if others := [i for i in items if group and not rules.diet_allows(user.diet, i.dish.veg_type, i.dish.jain_friendly)]:
+        named = [f"{i.dish.name} (for {' and '.join(planner.shares(group, i.dish_id)) or 'everyone'})" for i in others]
+        acks.append(AckRequirement(
+            code=rules.ACK_DIET, dishes=[i.dish.name for i in others],
+            message=f"Outside this account's own {user.diet} diet: {', '.join(named)}. Tell the user that, and ask them to confirm it.",
+        ))
     if total > s.high_value_threshold:
         acks.append(AckRequirement(
             code=rules.ACK_HIGH_VALUE,
@@ -60,6 +67,7 @@ def preview(
     override_constraints: bool = False,
 ) -> PreviewResult:
     s = get_settings()
+    lock(db, user)
     items = cart_svc.items_for(db, user)
     if not items:
         raise DomainError("CART_EMPTY", "The cart is empty. Add dishes with add_to_cart first.")
@@ -89,6 +97,7 @@ def preview(
         )
     # The checks above trust what the agent passed. This one reads the user's own words.
     entry = ledger.active(db, user)
+    ledger.touch(entry)
     checks = ledger.check(db, user, items, total, eta, entry)
     bad = ledger.broken(checks)
     if bad and not (override_constraints and all(c.can_override for c in bad)):
@@ -96,7 +105,7 @@ def preview(
     rests = cart_svc.restaurants_of(items)
     people = planner.people_view(group, items) if group else []
     addr = user_address(user)
-    acks = required_acks(user, total)
+    acks = required_acks(user, total, items, group)
     if bad:
         acks.insert(0, AckRequirement(code=rules.ACK_CONSTRAINT, message=ledger.override_message(bad)))
     now = utcnow()
@@ -154,6 +163,7 @@ def preview(
 
 # ---------------------------------------------------------------- place
 def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[str] | None = None) -> OrderOut:
+    lock(db, user)
     now = utcnow()
     conf = db.scalar(
         select(OrderConfirmation).where(OrderConfirmation.id == (confirmation_id or "").strip(), OrderConfirmation.user_id == user.id)
@@ -164,24 +174,15 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
         existing = db.scalar(select(Order.id).where(Order.confirmation_id == conf.id))
         raise DomainError("CONFIRMATION_ALREADY_USED", f"This confirmation was already used (order {existing}). Nothing new was placed.")
     if as_utc(conf.expires_at) <= now:
-        raise DomainError("CONFIRMATION_EXPIRED", "This preview expired. Call preview_order again and re-confirm with the user.")
-
-    given = {a.strip().upper() for a in (acknowledgements or [])}
-    missing = [code for code in conf.required_acks if code not in given]
-    if missing:
-        msgs = {a.code: a.message for a in required_acks(user, conf.total)}
-        msgs[rules.ACK_CONSTRAINT] = (conf.constraints or {}).get("override_message", "")
-        raise DomainError(
-            "NEEDS_USER_RECONFIRMATION",
-            "Not placed. Ask the user to confirm again: " + " ".join(msgs.get(c, c) for c in missing)
-            + f" Then call place_order with acknowledgements={missing}.",
-            {"missing_acknowledgements": missing, "total": conf.total},
-        )
+        raise DomainError("CONFIRMATION_EXPIRED", "This preview is no longer valid: it expired, or another order was placed since. "
+                          "Call preview_order again and re-confirm with the user.")
 
     items = cart_svc.items_for(db, user)
     group = planner.group(db, user)
     if not items or cart_svc.cart_hash(items, group) != conf.cart_hash:
         raise DomainError("CART_CHANGED", "The cart changed after the preview. Call preview_order again and show the new preview.")
+    if user_address(user).model_dump() != conf.address_snapshot:       # they said yes to an order to somewhere else
+        raise DomainError("ADDRESS_CHANGED", "The delivery address changed after the preview. Call preview_order again and show the new preview.")
     for item in items:  # restaurant could have closed / profile changed since preview
         cart_svc.validate_dish_for_user(db, user, item.dish, extra_allergens=(conf.constraints or {}).get("avoid_allergens"),
                                         eaters=cart_svc.eaters_of(group, item.dish_id))
@@ -191,6 +192,17 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
         bad = [c for c in ledger.broken(ledger.check(db, user, items, conf.total, conf.eta_minutes, entry)) if [c.kind, c.value] not in waived]
         if bad:
             raise ledger.mismatch_error(bad, "The user's limits changed after this preview. ")
+    given = {a.strip().upper() for a in (acknowledgements or [])}
+    now_due = {a.code: a.message for a in required_acks(user, conf.total, items, group)}      # they may have lowered their budget since
+    needed = list(dict.fromkeys([*conf.required_acks, *now_due]))
+    if missing := [code for code in needed if code not in given]:
+        why = {rules.ACK_CONSTRAINT: (conf.constraints or {}).get("override_message", ""), **now_due}
+        raise DomainError(
+            "NEEDS_USER_RECONFIRMATION",
+            "Not placed. Ask the user to confirm again: " + " ".join(why.get(c, c) for c in missing)
+            + f" Then call place_order with acknowledgements={missing}.",
+            {"missing_acknowledgements": missing, "total": conf.total},
+        )
 
     # Single-use, atomically: only one concurrent caller can flip used_at.
     res = db.execute(
@@ -201,6 +213,9 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
     )
     if res.rowcount != 1:
         raise DomainError("CONFIRMATION_ALREADY_USED", "This confirmation was just used or expired. Nothing new was placed.")
+    # The user's other previews go with it: whoever said yes to one of those meant the cart that is being ordered now.
+    db.execute(update(OrderConfirmation).where(OrderConfirmation.user_id == user.id, OrderConfirmation.used_at.is_(None), OrderConfirmation.expires_at > now)
+               .values(expires_at=now).execution_options(synchronize_session=False))
 
     prep, travel, eta = cart_svc.order_eta(user, items)
     order = Order(
@@ -213,7 +228,7 @@ def place(db: Session, user: User, confirmation_id: str, acknowledgements: list[
         prep_minutes=prep,
         travel_minutes=travel,
         eta_minutes=eta,
-        acknowledgements=sorted(given & set(conf.required_acks)),
+        acknowledgements=sorted(given & set(needed)),
         placed_at=now,
     )
     for i in items:
@@ -289,7 +304,7 @@ def order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOu
     people = [PersonView(**p) for p in ((conf.constraints or {}).get("people") or [])] if conf else []
     lines = [   # name and price as they were when ordered; the rest from the menu
         CartLine(dish_id=i.dish_id, name=i.name, unit_price=i.unit_price, quantity=i.quantity, line_total=i.unit_price * i.quantity,
-                 prep_minutes=dishes[i.dish_id].prep_minutes, veg_type=dishes[i.dish_id].veg_type, allergens=dishes[i.dish_id].allergens or [],
+                 prep_minutes=dishes[i.dish_id].prep_minutes, veg_type=dishes[i.dish_id].veg_type, allergens=rules.listed(dishes[i.dish_id].allergens),
                  restaurant_name=dishes[i.dish_id].restaurant.name if len(rests) > 1 else "",
                  for_people=[p.name for p in people if any(d.split(" × ")[-1] == i.name for d in p.dishes)])
         for i in order.items
@@ -367,6 +382,9 @@ def list_orders(db: Session, user: User, limit: int = 10) -> OrderList:
 
 
 def cancel(db: Session, user: User, order_id: str, reason: str = "") -> OrderOut:
+    if not (order_id or "").strip():       # no id means "the newest" for tracking; for cancelling that is a guess
+        raise DomainError("ORDER_ID_REQUIRED", "Say which order to cancel. track_order lists the user's orders on their way.")
+    lock(db, user)
     order = _get_order(db, user, order_id)
     now = utcnow()
     status = status_at(order, now)

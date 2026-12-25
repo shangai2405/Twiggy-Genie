@@ -34,9 +34,9 @@ def test_menu_names_are_never_limits():
 def test_random_combinations():
     """Limits must survive being mixed with each other and with dish names, in any order."""
     rnd = random.Random(7)
-    money = [("under {}", 1), ("max {} rupees", 1), ("{} ke andar", 1), ("{} tak", 1), ("budget {}", 1), ("below Rs. {}", 1)]
-    time = ["within {} minutes", "in {} min", "{} minute mein", "max {} minutes"]
-    allergy = [("no peanuts", "peanut"), ("without dairy", "dairy"), ("gluten free", "gluten"), ("mungfali nahi", "peanut")]
+    money = [("under {}", 1), ("max {} rupees", 1), ("{} ke andar", 1), ("{} tak", 1), ("budget {}", 1), ("below Rs. {}", 1), ("{} ku kulla", 1)]
+    time = ["within {} minutes", "in {} min", "{} minute mein", "max {} minutes", "{} minutes la"]
+    allergy = [("no peanuts", "peanut"), ("without dairy", "dairy"), ("gluten free", "gluten"), ("mungfali nahi", "peanut"), ("egg vendam", "egg")]
     plain = [d for d in DISHES if not re.search("chicken|mutton|prawn|crab|fish|egg|rogan", d, re.I)]
     for _ in range(3000):
         n, m = rnd.choice([120, 250, 450, 1500]), rnd.choice([20, 30, 45])
@@ -97,3 +97,21 @@ def test_long_or_odd_input_is_cheap():
     "anything over 4 stars", "I hate waiting", "my flat is 1203, tower 5", "call 9876543210", "total 3 dishes"])
 def test_these_are_not_limits(text):
     assert not [c for c in intent.parse(text).constraints if c.strength == "hard"]
+
+
+def test_tamil_mixed_with_english():
+    """Live, 24 Dec: "enakku spicy food venum, 300 kulla, peanut vendam allergy iruku" was understood by the LLM and by nothing else."""
+    for text, kind, value, said in (
+            ("enakku spicy food venum, 300 kulla", "max_total", 300, "300 kulla"), ("450 ku mela poga koodadhu", "max_total", 450, "450 ku mela poga koodadhu"),
+            ("peanut vendam, allergy iruku", "avoid_allergen", "peanut", "peanut vendam"), ("arai mani nerathula venum", "max_eta", 30, "arai mani nerathula"),
+            ("30 minutes la varanum", "max_eta", 30, "30 minutes la"), ("naan saivam", "diet", "veg", "naan saivam")):
+        assert [(c.kind, c.value, c.span) for c in intent.parse(text).constraints if c.strength == "hard"] == [(kind, value, said)], text
+    for text in ("butter naan 2 venum", "8 mani ku dinner venum", "a la carte menu", "peanut ulla dish venuma"):        # bread, eight o'clock, French, "with peanuts"
+        assert not intent.parse(text).constraints, text
+    assert intent.parse("pizza la do").food_words == ["pizza"]                       # Hindi: bring a pizza
+
+
+def test_no_such_allergy():
+    for text in ("peanut allergy nahi hai", "peanut allergy illa", "mujhe peanut allergy nahi hai, chikki bhejo"):
+        assert intent.parse(text).releases == ["avoid_allergen:peanut"] and not intent.parse(text).constraints, text
+    assert [c.value for c in intent.parse("paneer se allergy nahi hai but doodh se hai").constraints] == ["dairy"]

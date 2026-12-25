@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 DIETS = ("veg", "jain", "eggetarian", "nonveg")
 ALLERGENS = ("dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish")
+UNKNOWN = "unknown"      # in a dish's list: the menu doesn't say what is in it. An empty list means none of the above.
 
 # How people actually write allergens -> canonical dataset values.
 _ALLERGEN_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -73,10 +74,19 @@ class SafetyVerdict:
     reasons: tuple[str, ...]  # e.g. ("ALLERGEN:peanut", "DIET:veg")
 
 
-def check_dish(diet: str, user_allergens: list[str], veg_type: str, jain_friendly: bool, dish_allergens: list[str]) -> SafetyVerdict:
+def listed(dish_allergens: list[str] | None) -> list[str]:
+    return [UNKNOWN] if dish_allergens is None else list(dish_allergens)
+
+
+def contains(dish_allergens: list[str] | None, allergen: str) -> bool:
+    """It does, or nobody knows. A dish without allergen information isn't safe for someone who has to avoid one."""
+    return bool({allergen, UNKNOWN} & set(listed(dish_allergens)))
+
+
+def check_dish(diet: str, user_allergens: list[str], veg_type: str, jain_friendly: bool, dish_allergens: list[str] | None) -> SafetyVerdict:
     reasons: list[str] = []
-    for a in dish_allergens:
-        if a in user_allergens:
+    for a in listed(dish_allergens):
+        if a in user_allergens or (a == UNKNOWN and user_allergens):
             reasons.append(f"ALLERGEN:{a}")
     if not diet_allows(diet, veg_type, jain_friendly):
         reasons.append(f"DIET:{diet}")
@@ -87,7 +97,9 @@ def explain_reasons(reasons: tuple[str, ...] | list[str]) -> str:
     parts = []
     for r in reasons:
         kind, _, val = r.partition(":")
-        if kind == "ALLERGEN":
+        if val == UNKNOWN:
+            parts.append("has no allergen information")
+        elif kind == "ALLERGEN":
             parts.append(f"contains {val.replace('_', ' ')} (in your allergen list)")
         elif kind == "DIET":
             parts.append(f"is not suitable for a {val} diet")
@@ -141,6 +153,7 @@ def scrub_merchant_text(text: str) -> tuple[str, bool]:
 ACK_HIGH_VALUE = "HIGH_VALUE"        # total above high_value_threshold (₹2,000)
 ACK_OVER_BUDGET = "OVER_BUDGET"      # total above the user's default budget
 ACK_CONSTRAINT = "CONSTRAINT_OVERRIDE"  # the cart breaks a limit from the user's own words, and they want it anyway
+ACK_DIET = "DIET_EXCEPTION"          # a dish for someone else in the group that the account's own diet rules out
 ACK_DESCRIPTIONS = {
     ACK_HIGH_VALUE: "The total is above ₹{threshold}. Ask the user to confirm this amount again.",
     ACK_OVER_BUDGET: "The total is above the user's default budget of ₹{budget}. Ask the user to confirm going over budget.",

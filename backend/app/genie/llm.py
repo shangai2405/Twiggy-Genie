@@ -10,7 +10,8 @@ Free-tier models are often overloaded (429/503), so this module:
 - remembers which model last answered and tries it first for a while ("sticky");
 - puts models that were just overloaded at the back of the line for a cooldown;
 - caps the total time one call may spend (LLM_CALL_BUDGET_SECONDS);
-- skips fallback models whose name the provider rejects, and drops reasoning_effort for models
+- goes on to a second provider, if there is one (LLM2_*): the first one's quota covers all of its models;
+- skips fallback models whose name the provider doesn't know, and drops reasoning_effort for models
   that don't accept it.
 The per-model status is shown on /api/health so failures can be diagnosed without the API key."""
 import asyncio
@@ -32,7 +33,7 @@ log = logging.getLogger("twiggy.llm")
 
 # Process-wide model health: {model: {"status": str, "at": float, "ok_at": float, "fail_at": float}}
 MODEL_STATE: dict[str, dict] = {}
-_BAD_MODELS: set[str] = set()   # names the provider rejected (400/404); never retried in this process
+_BAD_MODELS: set[str] = set()   # names the provider doesn't know; never retried in this process
 
 
 def clean_model_name(name: str) -> str:
@@ -49,6 +50,24 @@ def model_list(primary: str, fallbacks: str) -> list[str]:
         m = clean_model_name(m)
         if m and m not in out:
             out.append(m)
+    return out
+
+
+def all_models(s: Settings) -> tuple[list[str], list[str]]:
+    """(the first provider's models, the second's)"""
+    first = model_list(s.llm_model, s.llm_fallback_models)
+    second = [m for m in model_list("", s.llm2_models) if m not in first] if s.llm2_base_url and s.llm2_api_key else []
+    return first, second
+
+
+def _plain(messages: list[dict]) -> list[dict]:
+    """The messages without what only the provider they came from understands, e.g. Gemini's thought signatures."""
+    out = []
+    for m in messages:
+        m = {k: v for k, v in m.items() if k in ("role", "content", "tool_calls", "tool_call_id")}
+        if m.get("tool_calls"):
+            m["tool_calls"] = [{"id": c["id"], "type": "function", "function": {k: c["function"][k] for k in ("name", "arguments")}} for c in m["tool_calls"]]
+        out.append(m)
     return out
 
 
@@ -114,13 +133,20 @@ class LLMUnavailable(RuntimeError):
 
 
 class LLM:
+    second: list[str] | tuple = ()              # the second provider's models, and how to reach them
+    client2: AsyncOpenAI | None = None
+
     def __init__(self, settings: Settings | None = None):
         self.s = settings or get_settings()
         if not self.s.llm_api_key:
             raise LLMNotConfigured("LLM_API_KEY is not set. Put a free Gemini (or Groq/OpenRouter) key in backend/.env.")
         self.client = AsyncOpenAI(base_url=self.s.llm_base_url, api_key=self.s.llm_api_key, max_retries=0,
                                   timeout=self.s.llm_request_timeout_seconds)
-        self.models = model_list(self.s.llm_model, self.s.llm_fallback_models)
+        first, self.second = all_models(self.s)
+        self.models = first + self.second
+        if self.second:
+            self.client2 = AsyncOpenAI(base_url=self.s.llm2_base_url, api_key=self.s.llm2_api_key, max_retries=0,
+                                       timeout=self.s.llm_request_timeout_seconds)
         self._no_reasoning: set[str] = set()
 
     async def chat(self, messages: list[dict], tools: list[dict], usage: Usage, tool_choice: str = "auto") -> dict:
@@ -182,7 +208,7 @@ class LLM:
         content = [{"type": "text", "text": prompt},
                    {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}}]
         failed: Exception | None = None
-        for model in ordered_models(self.models):
+        for model in ordered_models([m for m in self.models if m not in self.second]):
             try:
                 resp = await self.client.chat.completions.create(model=model, messages=[{"role": "user", "content": content}],
                                                                  temperature=0, timeout=self.s.transcribe_timeout_seconds)
@@ -209,12 +235,16 @@ class LLM:
                 _record(model, f"overloaded ({e.status_code})")
                 return e
             if e.status_code in (400, 404) and model != self.models[0]:
-                # A misconfigured fallback must not break the chat: skip it for good.
+                # A misconfigured fallback must not break the chat. A name the provider doesn't know is skipped for good.
+                # Any other 400 may be about this one request, so then the model only goes to the back of the line for a while.
                 _record(model, f"rejected ({e.status_code})")
-                _BAD_MODELS.add(model)
+                if e.status_code == 404 or "model name" in str(e).lower():
+                    _BAD_MODELS.add(model)
                 log.warning("fallback model %r rejected (%s): %s", model, e.status_code, e)
                 return e
             _record(model, f"error ({e.status_code})")
+            if e.status_code in (401, 403) and self.second:        # one provider's key has expired or was withdrawn: the other one's still works
+                return e
             raise  # a real error on the primary (bad request, bad key): surface it
         except (APITimeoutError, APIConnectionError) as e:
             usage.errors.append(f"{model}:{type(e).__name__}")
@@ -222,20 +252,21 @@ class LLM:
             return e
 
     async def _call(self, model: str, messages: list[dict], tools: list[dict], usage: Usage, tool_choice: str) -> dict:
-        kwargs = dict(model=model, messages=messages, temperature=self.s.llm_temperature)
+        client = self.client2 if model in self.second else self.client
+        kwargs = dict(model=model, messages=_plain(messages) if model in self.second else messages, temperature=self.s.llm_temperature)
         if tools:
             kwargs.update(tools=tools, tool_choice=tool_choice)
         if self.s.llm_reasoning_effort and model not in self._no_reasoning:
             kwargs["reasoning_effort"] = self.s.llm_reasoning_effort
         t0 = asyncio.get_running_loop().time()
         try:
-            resp = await self.client.chat.completions.create(**kwargs)
+            resp = await client.chat.completions.create(**kwargs)
         except APIStatusError as e:
             if e.status_code == 400 and "reasoning_effort" in kwargs:
                 # Some models reject the reasoning setting; remember that and retry this model once without it.
                 self._no_reasoning.add(model)
                 kwargs.pop("reasoning_effort")
-                resp = await self.client.chat.completions.create(**kwargs)
+                resp = await client.chat.completions.create(**kwargs)
             else:
                 raise
         usage.llm_ms += (asyncio.get_running_loop().time() - t0) * 1000
