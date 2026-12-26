@@ -57,7 +57,7 @@ export default function AuthScreen({ onAuthed, notice }: { onAuthed: (p: Profile
         {mode === "signup" && (
           <div>
             <label htmlFor="name">Your name</label>
-            <input id="name" autoComplete="name" maxLength={120} value={form.name} onChange={(e) => set("name", e.target.value)} />
+            <input id="name" autoComplete="name" required minLength={2} pattern=".*\S.*\S.*" title="At least 2 characters" maxLength={120} value={form.name} onChange={(e) => set("name", e.target.value)} />
           </div>
         )}
         <div>
